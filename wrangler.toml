@@ -86,7 +86,7 @@ CAREERS_FEED_URL = "https://app.tonbab.com/api/careers/codustry/jobs"
 # locally. CI deploys go through one of the named envs below.
 
 [env.staging]
-name = "khaopad-staging"
+name = "khaopad-example-staging"
 # routes = [
 #   { pattern = "staging.example.com/*", zone_name = "example.com" },
 # ]
@@ -101,20 +101,25 @@ BETTER_AUTH_URL = "https://staging.example.com"
 
 [[env.staging.d1_databases]]
 binding = "DB"
-database_name = "khaopad-db-staging"
+database_name = "khaopad-example-db-staging"
 database_id = "STAGING_DB_ID"
 migrations_dir = "drizzle"
 
 [[env.staging.r2_buckets]]
 binding = "MEDIA_BUCKET"
-bucket_name = "khaopad-media-staging"
+bucket_name = "khaopad-example-media-staging"
 
 [[env.staging.kv_namespaces]]
 binding = "CONTENT_CACHE"
 id = "STAGING_KV_ID"
 
 [env.production]
-name = "khaopad"
+# The live demo (PRODUCTION_PUBLIC_URL, khaopad-example.codustry.workers.dev)
+# is the top-level Worker "khaopad-example", so this env uses the same name
+# and never a generic one another install could share. Its ids are still
+# placeholders, so `--env production` fails fast instead of deploying; point
+# them at the real resources before using this env.
+name = "khaopad-example"
 # routes = [
 #   { pattern = "example.com/*", zone_name = "example.com" },
 # ]
