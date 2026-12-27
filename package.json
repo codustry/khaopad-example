@@ -1,6 +1,6 @@
 {
   "name": "khaopad",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "description": "Khao Pad (ข้าวผัด) — Modular CMS for Cloudflare",
   "private": true,
   "type": "module",
@@ -15,7 +15,7 @@
     "lint": "prettier --check . && eslint .",
     "format": "prettier --write .",
     "db:generate": "drizzle-kit generate",
-    "db:migrate": "wrangler d1 migrations apply khaopad-db --local",
+    "db:migrate": "wrangler d1 migrations apply khaopad-example-db --local",
     "db:migrate:remote": "wrangler d1 migrations apply khaopad-example-db --remote",
     "db:migrate:remote:staging": "wrangler d1 migrations apply khaopad-db-staging --remote --env staging",
     "db:migrate:remote:production": "wrangler d1 migrations apply khaopad-db --remote --env production",
@@ -35,7 +35,9 @@
     "guard:css:update": "node scripts/css-inventory.mjs --update",
     "guard:head": "node scripts/head-guard.mjs",
     "guard:contract": "node scripts/contract-guard.mjs",
-    "guard:contract:update": "node scripts/contract-guard.mjs --update"
+    "guard:contract:update": "node scripts/contract-guard.mjs --update",
+    "guard:touch": "node scripts/admin-touch-audit.mjs",
+    "guard:layout": "node scripts/admin-layout-audit.mjs --check"
   },
   "dependencies": {
     "@inlang/paraglide-js": "^3.5.1",
@@ -72,6 +74,7 @@
     "eslint-plugin-svelte": "^3.24.1",
     "fast-check": "^5.0.1",
     "globals": "^17.15.0",
+    "playwright": "^1.66.1",
     "prettier": "^3.10.3",
     "prettier-plugin-svelte": "^4.2.0",
     "svelte-check": "^4.8.1",

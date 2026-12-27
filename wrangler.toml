@@ -82,6 +82,9 @@ id = "eaa2d962e21c44a585a64fcf497e1e5f"
 WORKERS_ENV = "production"
 SUPPORTED_LOCALES = "en,th"
 DEFAULT_LOCALE = "en"
+# Khao Pad 5.1: the admin falls back to ADMIN_DEFAULT_LOCALE (engine default
+# "th"). Keep the 5.0 behaviour of an English admin on this English-first demo.
+ADMIN_DEFAULT_LOCALE = "en"
 PUBLIC_SITE_URL = "https://khaopad-example.codustry.workers.dev"
 # CMS_SITE_URL is a deprecated alias used only by the R2 media URL helper.
 CMS_SITE_URL = "https://khaopad-example.codustry.workers.dev"
