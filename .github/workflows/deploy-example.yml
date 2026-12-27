@@ -1,0 +1,113 @@
+name: Deploy khaopad-example (live demo)
+
+# The real deploy pipeline for THIS repo's live demo,
+# https://khaopad-example.codustry.workers.dev. deploy.yml beside it is the
+# Khao Pad engine's reference template: it deploys `--env <name>`, whose ids
+# are placeholders here, and it is overwritten on every engine merge. The
+# demo is the TOP-LEVEL wrangler.toml config (worker khaopad-example,
+# D1 khaopad-example-db), so this workflow deploys without --env.
+#
+# Manual dispatch only. Credentials are the org-level
+# CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID secrets.
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target (only the live demo exists)"
+        required: true
+        type: choice
+        default: production
+        options: [production]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-example-production
+  cancel-in-progress: false
+
+jobs:
+  # Gate: same checks as ci.yml. If these fail, nothing deploys.
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Compile Paraglide messages
+        run: pnpm exec paraglide-js compile --project ./project.inlang --outdir ./src/lib/paraglide
+      - name: Type-check
+        run: pnpm run check
+      - name: Lint
+        run: pnpm run lint
+      - name: Test
+        run: pnpm run test
+      - name: Build
+        run: pnpm run build
+
+  deploy:
+    runs-on: ubuntu-latest
+    needs: gate
+    environment:
+      name: production
+      url: https://khaopad-example.codustry.workers.dev
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      # Fresh runner: src/lib/paraglide is gitignored, so compile again here.
+      - name: Compile Paraglide messages
+        run: pnpm exec paraglide-js compile --project ./project.inlang --outdir ./src/lib/paraglide
+      - run: pnpm build
+
+      # Restore point before the schema changes:
+      #   wrangler d1 time-travel restore khaopad-example-db --bookmark=<bookmark>
+      - name: Record D1 time-travel bookmark
+        run: pnpm exec wrangler d1 time-travel info khaopad-example-db --json
+
+      # Migrations are additive (expand/contract, docs/UPDATING.md), so they
+      # go first and the previous Worker keeps working on the new schema.
+      # A failure stops the run before the new code deploys.
+      - name: Apply D1 migrations
+        run: pnpm exec wrangler d1 migrations apply khaopad-example-db --remote
+
+      - name: Deploy Worker
+        run: pnpm exec wrangler deploy
+
+  smoke-test:
+    runs-on: ubuntu-latest
+    needs: deploy
+    steps:
+      - name: Probe public URLs
+        env:
+          URL: https://khaopad-example.codustry.workers.dev
+        run: |
+          set -euo pipefail
+          fail=0
+          for path in /en /th /en/products /en/cart /en/collections /admin/login /api/health; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 15 "$URL$path?smoke=$GITHUB_RUN_ID" || echo "000")
+            echo "  $path → HTTP $code"
+            [[ "$code" =~ ^(2|3)..$ ]] || fail=1
+          done
+          curl -s --max-time 15 "$URL/api/health?smoke=$GITHUB_RUN_ID"; echo
+          if [[ "$fail" == 1 ]]; then
+            echo "::error::A public URL did not answer 2xx/3xx. Check: pnpm exec wrangler tail"
+            exit 1
+          fi
