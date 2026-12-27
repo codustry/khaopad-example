@@ -1,12 +1,19 @@
 import { redirect, error } from "@sveltejs/kit";
 import { drizzle } from "drizzle-orm/d1";
-import { and, desc, eq, gte, ne, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/sqlite-core";
+import { startOfDayInZone } from "$lib/i18n/format";
+import { and, desc, eq, gte, sql } from "drizzle-orm";
 import * as schema from "$lib/server/content/schema";
-import { canManageUsers, hasRole } from "$lib/server/auth/permissions";
+import {
+  articleListScope,
+  canManageUsers,
+  hasRole,
+} from "$lib/server/auth/permissions";
 import { AnalyticsService } from "$lib/server/analytics";
 import { isPluginEnabled } from "$lib/plugins/optional";
 import { getEnabledPlugins } from "$lib/server/plugins/enabled";
 import { shopOrders } from "$plugins/shop/schema-cart";
+import { collectedOrderTotals } from "$plugins/shop/finance-report";
 import {
   shopInventoryItems,
   shopInventoryLevels,
@@ -51,30 +58,29 @@ type ShopSection = {
  * route), and only when the shop plugin is in the enabled set — a
  * site that doesn't sell anything gets no empty commerce section.
  *
- * "Today" is the UTC calendar day: createdAt ISO strings compare
- * lexically, and 'YYYY-MM-DDT…' > 'YYYY-MM-DD'. Cancelled orders are
- * excluded from both counts and revenue.
+ * "Today" is the admin's calendar day (Bangkok), as a UTC instant:
+ * createdAt ISO strings compare lexically against it. Counts and revenue cover
+ * orders that collected money only (net of their refunds) — never
+ * pending or cancelled ones.
  */
 async function loadShopSection(
   d1: D1Database,
   now: Date,
+  locale: string,
 ): Promise<ShopSection> {
   const db = drizzle(d1);
-  const todayStart = now.toISOString().slice(0, 10);
+  // Low-stock rows show the product title in the admin's language,
+  // falling back to English.
+  const ownTitle = alias(shopProductLocalizations, "own_title");
+  const todayStart = startOfDayInZone(now).toISOString();
   const weekStart = new Date(
     now.getTime() - 7 * 24 * 60 * 60 * 1000,
   ).toISOString();
-  const notCancelled = ne(shopOrders.status, "cancelled");
-
-  const aggregate = (cutoff: string) =>
-    db
-      .select({
-        orders: sql<number>`count(*)`,
-        revenueSatang: sql<number>`coalesce(sum(${shopOrders.totalSatang}), 0)`,
-      })
-      .from(shopOrders)
-      .where(and(gte(shopOrders.createdAt, cutoff), notCancelled))
-      .get();
+  // Revenue is money actually collected — the finance report's rule
+  // (collectedOrderTotals): paid orders only, net of their refunds.
+  // Pending orders are not revenue: anyone can create one from the
+  // storefront without paying.
+  const aggregate = (cutoff: string) => collectedOrderTotals(d1, cutoff);
 
   const available = sql<number>`${shopInventoryLevels.onHand} - ${shopInventoryLevels.reserved}`;
 
@@ -98,7 +104,9 @@ async function loadShopSection(
       .select({
         variantId: shopProductVariants.id,
         productId: shopProductVariants.productId,
-        productTitle: shopProductLocalizations.title,
+        productTitle: sql<
+          string | null
+        >`coalesce(${ownTitle.title}, ${shopProductLocalizations.title})`,
         variantTitle: shopProductVariants.titleCached,
         available,
       })
@@ -116,6 +124,13 @@ async function loadShopSection(
         and(
           eq(shopProductLocalizations.productId, shopProductVariants.productId),
           eq(shopProductLocalizations.locale, "en"),
+        ),
+      )
+      .leftJoin(
+        ownTitle,
+        and(
+          eq(ownTitle.productId, shopProductVariants.productId),
+          eq(ownTitle.locale, locale),
         ),
       )
       .where(
@@ -183,7 +198,12 @@ export const load: PageServerLoad = async ({ locals, platform }) => {
   ] = await Promise.all([
     locals.content.listArticles({ limit: 1 }),
     locals.content.listArticles({ status: "published", limit: 1 }),
-    locals.content.listArticles({ status: "draft", limit: DRAFTS_LIMIT }),
+    // Drafts link to the editor, so an author sees only their own.
+    locals.content.listArticles({
+      ...articleListScope(locals.user),
+      status: "draft",
+      limit: DRAFTS_LIMIT,
+    }),
     // Pull a window of published articles, then filter in-memory for
     // future publishedAt. Cheap as long as the published count stays
     // moderate; revisit if a single instance ever holds 10k+ articles.
@@ -234,8 +254,11 @@ export const load: PageServerLoad = async ({ locals, platform }) => {
   ]);
 
   const nowIso = now.toISOString();
+  const scope = articleListScope(locals.user);
   const scheduled = publishedForSchedule.items
     .filter((a) => a.publishedAt && a.publishedAt > nowIso)
+    // Rows link to the editor: an author sees only their own.
+    .filter((a) => !scope.authorId || a.authorId === scope.authorId)
     .sort((a, b) => (a.publishedAt ?? "").localeCompare(b.publishedAt ?? ""))
     .slice(0, SCHEDULED_LIMIT);
 
@@ -257,10 +280,22 @@ export const load: PageServerLoad = async ({ locals, platform }) => {
   // Best-effort — empty arrays if the queries fail (fresh install,
   // no data yet, etc.).
   const analytics = new AnalyticsService(platform.env.DB);
-  const [topArticles, topSearchTerms, noResultTerms] = await Promise.all([
+  const [
+    topArticles,
+    topSearchTerms,
+    noResultTerms,
+    dailyViews,
+    viewsCompared,
+  ] = await Promise.all([
     analytics.topArticles(30, 5).catch(() => []),
     analytics.topSearchTerms(30, 5).catch(() => []),
     analytics.topNoResultTerms(30, 5).catch(() => []),
+    analytics.dailyViews(30).catch(() => []),
+    // `null` (not `{current: 0}`) so the tile can distinguish "the
+    // analytics tables aren't there" from "nobody visited".
+    analytics
+      .viewsWithPrevious(30)
+      .catch(() => null as { current: number; previous: number | null } | null),
   ]);
 
   // Resolve refIds → article titles + slugs in one pass so the tile
@@ -288,13 +323,22 @@ export const load: PageServerLoad = async ({ locals, platform }) => {
       });
     }
   }
-  const topArticlesResolved = topArticles.map((r) => {
+  // A 14-day sparkline per top article: "steady, spiking or dying?" is
+  // a different question from "how many", and the ranking alone cannot
+  // answer it. Capped at the 5 rows already fetched, so this is at most
+  // 5 more indexed reads.
+  const sparklines = await Promise.all(
+    topArticles.map((r) => analytics.sparkline(r.path, 14).catch(() => [])),
+  );
+
+  const topArticlesResolved = topArticles.map((r, i) => {
     const meta = r.refId ? articleById.get(r.refId) : null;
     return {
       path: r.path,
       total: r.total,
       title: meta?.title ?? r.path,
       articleId: meta?.id ?? null,
+      spark: sparklines[i].map((p) => p.count),
     };
   });
 
@@ -313,7 +357,11 @@ export const load: PageServerLoad = async ({ locals, platform }) => {
   );
   const shop =
     shopEnabled && hasRole(locals.user, "admin")
-      ? await loadShopSection(platform.env.DB, now).catch(() => null)
+      ? await loadShopSection(
+          platform.env.DB,
+          now,
+          locals.locale ?? "en",
+        ).catch(() => null)
       : null;
 
   return {
@@ -354,6 +402,8 @@ export const load: PageServerLoad = async ({ locals, platform }) => {
     topArticles: topArticlesResolved,
     topSearchTerms,
     noResultTerms,
+    dailyViews,
+    viewsCompared,
   };
 };
 

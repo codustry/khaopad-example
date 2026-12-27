@@ -18,9 +18,10 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { Button } from '$lib/components/ui';
-	import { Search, X } from 'lucide-svelte';
+	import { Search, X } from '@lucide/svelte';
 	import * as m from '$lib/paraglide/messages';
 	import type { Snippet } from 'svelte';
+	import FilterChips from './FilterChips.svelte';
 
 	export type FilterOption = { value: string; label: string };
 	export type Filter = {
@@ -28,6 +29,13 @@
 		param: string;
 		label: string;
 		options: FilterOption[];
+		/**
+		 * Chips mode only: `false` hides the chip behind "Add filter" until
+		 * the filter is used. Default true.
+		 */
+		pinned?: boolean;
+		/** `date` adds a custom From / To range (`YYYY-MM-DD..YYYY-MM-DD`). */
+		type?: 'select' | 'date';
 	};
 
 	let {
@@ -37,7 +45,11 @@
 		selectedCount = 0,
 		bulkActions,
 		onClearSelection,
-		extra
+		extra,
+		showSearch = true,
+		inset = false,
+		chips = false,
+		end
 	}: {
 		searchParam?: string;
 		searchPlaceholder?: string;
@@ -47,7 +59,42 @@
 		bulkActions?: Snippet;
 		onClearSelection?: () => void;
 		extra?: Snippet;
+		/** Hide the search box (filters only). */
+		showSearch?: boolean;
+		/** Inside an IndexTable card: no outer margin. */
+		inset?: boolean;
+		/** Filters as chips with popovers (IndexTable v2) instead of selects. */
+		chips?: boolean;
+		/** Right-aligned controls on the search row (sort, select mode). */
+		end?: Snippet;
 	} = $props();
+
+	let searchInput = $state<HTMLInputElement | null>(null);
+
+	/**
+	 * `/` focuses the list search (Shopify / GitHub convention), unless
+	 * the user is already typing somewhere.
+	 */
+	function onWindowKeydown(event: KeyboardEvent) {
+		if (event.key !== '/' || event.metaKey || event.ctrlKey || event.altKey) return;
+		const target = event.target as HTMLElement | null;
+		if (
+			target &&
+			(target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))
+		) {
+			return;
+		}
+		if (!searchInput) return;
+		event.preventDefault();
+		searchInput.focus();
+	}
+
+	function clearAllFilters() {
+		const url = new URL(page.url);
+		for (const f of filters) url.searchParams.delete(f.param);
+		url.searchParams.delete('page');
+		goto(url, { keepFocus: true, noScroll: true });
+	}
 
 	let searchValue = $state(page.url.searchParams.get(searchParam) ?? '');
 	let debounceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -82,6 +129,8 @@
 	}
 </script>
 
+<svelte:window onkeydown={showSearch ? onWindowKeydown : undefined} />
+
 {#if selectedCount > 0}
 	<!--
 		Replaces the toolbar rather than stacking below it: two competing
@@ -92,9 +141,11 @@
 	<div
 		role="status"
 		aria-live="polite"
-		class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted px-4 py-3"
+		class="{inset
+			? 'mb-3'
+			: 'mb-4'} flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted px-4 py-3"
 	>
-		<p class="text-sm font-medium">
+		<p class="type-body type-medium">
 			{m.admin_n_selected({ count: selectedCount })}
 		</p>
 		<div class="flex flex-wrap items-center gap-2">
@@ -107,39 +158,46 @@
 		</div>
 	</div>
 {:else}
-	<div class="mb-4 flex flex-wrap items-center gap-3">
-		<div class="relative min-w-48 flex-1">
+	<div class="{inset ? 'mb-3' : 'mb-4'} flex flex-wrap items-center gap-3">
+		{#if showSearch}
+		<div class="relative min-w-48 flex-1 basis-full sm:basis-auto">
 			<Search
 				class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
 				aria-hidden="true"
 			/>
 			<input
+				bind:this={searchInput}
 				type="search"
 				value={searchValue}
 				oninput={onSearchInput}
 				placeholder={searchPlaceholder ?? m.admin_search()}
 				aria-label={searchPlaceholder ?? m.admin_search()}
-				class="search-input h-11 w-full rounded-md border border-input bg-background pl-9 pr-9 text-base focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:h-9 sm:text-sm"
+				class="type-control search-input h-11 w-full rounded-md border border-input bg-background pl-9 pr-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:h-9"
 			/>
 			{#if searchValue}
 				<button
 					type="button"
 					onclick={clearSearch}
 					aria-label={m.admin_clear_search()}
-					class="absolute right-2 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+					class="absolute right-0 top-1/2 grid h-11 w-11 -translate-y-1/2 place-items-center rounded md:right-1 md:h-7 md:w-7 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
 				>
 					<X class="h-3.5 w-3.5" aria-hidden="true" />
 				</button>
 			{/if}
 		</div>
+		{/if}
 
-		{#each filters as filter (filter.param)}
-			<label class="flex items-center gap-2 text-sm">
+		{#if chips && filters.length > 0}
+			<FilterChips {filters} onChange={navigateWith} onClearAll={clearAllFilters} />
+		{/if}
+
+		{#each chips ? [] : filters as filter (filter.param)}
+			<label class="type-body flex items-center gap-2">
 				<span class="text-muted-foreground">{filter.label}:</span>
 				<select
 					value={page.url.searchParams.get(filter.param) ?? ''}
 					onchange={(e) => navigateWith(filter.param, (e.target as HTMLSelectElement).value)}
-					class="h-11 rounded-md border border-input bg-background px-2 text-base focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:h-9 sm:text-sm"
+					class="type-control h-11 rounded-md border border-input bg-background px-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:h-9"
 				>
 					<option value="">{m.cms_filter_all()}</option>
 					{#each filter.options as option (option.value)}
@@ -150,6 +208,7 @@
 		{/each}
 
 		{#if extra}{@render extra()}{/if}
+		{#if end}<div class="ml-auto flex items-center gap-2">{@render end()}</div>{/if}
 	</div>
 {/if}
 

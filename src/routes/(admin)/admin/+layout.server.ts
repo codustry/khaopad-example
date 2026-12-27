@@ -1,9 +1,11 @@
 import { error, redirect } from "@sveltejs/kit";
 import { hasRole } from "$lib/server/auth/permissions";
-import { getEnabledPlugins } from "$lib/server/plugins/enabled";
+import { isPluginEnabled } from "$lib/plugins/optional";
+import { getShellSettings } from "$lib/server/plugins/enabled";
+import { loadNavCounts } from "$lib/server/admin/nav-counts";
 import type { LayoutServerLoad } from "./$types";
 
-export const load: LayoutServerLoad = async ({ locals, url }) => {
+export const load: LayoutServerLoad = async ({ locals, url, platform }) => {
   // Routes that render their own layout (no sidebar) and don't require auth.
   // The reset pages MUST be here: they are reached by people who cannot
   // sign in, so gating them behind a session would redirect the only
@@ -20,14 +22,28 @@ export const load: LayoutServerLoad = async ({ locals, url }) => {
     url.pathname.startsWith("/admin/invite/");
 
   if (isPublicCms) {
-    // Login/signup render without the shell, so they need no nav gate —
-    // and skipping the settings read keeps the unauthenticated path off
-    // the database.
-    return { user: locals.user, enabledPlugins: [] };
+    // Login/signup render without the shell, so they need no nav gate.
+    // They still name the site (tab title, brand): a deployment that
+    // sets its site name never shows the engine's name, signed in or
+    // not. getShellSettings never throws and falls back to null.
+    const { siteName } = await getShellSettings(locals.content);
+    return {
+      user: locals.user,
+      enabledPlugins: [],
+      siteName,
+      navCounts: {},
+    };
   }
 
   // Redirect to login if not authenticated
   if (!locals.user) {
+    // An MCP client's consent screen must survive the sign-in detour.
+    if (url.pathname.startsWith("/admin/oauth/")) {
+      throw redirect(
+        302,
+        `/admin/login?next=${encodeURIComponent(url.pathname + url.search)}`,
+      );
+    }
     throw redirect(302, "/admin/login");
   }
 
@@ -49,8 +65,24 @@ export const load: LayoutServerLoad = async ({ locals, url }) => {
   // the client filters the same static registry with the same array
   // that rendered the server HTML, so there is no flash of a nav group
   // that is about to disappear, and no hydration mismatch.
+  //
+  // The same settings read also gives the sidebar the site's own name
+  // (an operator with two sites can tell which one is open), so this is
+  // still one read, as getEnabledPlugins() was.
+  // (getShellSettings applies getEnabledPlugins' rules and fallback.)
+  const { enabledPlugins, siteName } = await getShellSettings(locals.content);
+
+  // Sidebar count badges (pending comments / reviews, orders to fulfil
+  // or owing a refund).
+  // Cached and time-boxed inside; never throws.
+  const navCounts = await loadNavCounts(platform?.env?.DB, locals.user, {
+    shop: isPluginEnabled("shop", enabledPlugins),
+  });
+
   return {
     user: locals.user,
-    enabledPlugins: await getEnabledPlugins(locals.content),
+    enabledPlugins,
+    siteName,
+    navCounts,
   };
 };

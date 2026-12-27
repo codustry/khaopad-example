@@ -6,12 +6,14 @@
  * dispatcher; both transitions are audit-logged with the open-string
  * actions "review.approve" / "review.reject" (AuditAction widening).
  */
+import { background } from "$lib/server/background";
 import { error, fail, redirect } from "@sveltejs/kit";
 import { canManageTaxonomy } from "$lib/server/auth/permissions";
 import { logAudit } from "$lib/server/audit";
 import { dispatchEvent } from "$lib/server/webhooks";
 import { ReviewService } from "$plugins/reviews/service";
 import { ShopService } from "$plugins/shop/service";
+import { localizedTitle } from "$lib/i18n/localized-title";
 import type { ReviewStatus } from "$plugins/reviews/schema";
 import type { Actions, PageServerLoad } from "./$types";
 
@@ -53,7 +55,7 @@ export const load: PageServerLoad = async ({ locals, url, platform }) => {
     if (!p) continue;
     productById[p.id] = {
       slug: p.slug,
-      title: p.localizations.en?.title ?? p.localizations.th?.title ?? p.slug,
+      title: localizedTitle(p.localizations, locals.locale ?? "en") ?? p.slug,
     };
   }
 
@@ -108,15 +110,18 @@ export const actions: Actions = {
     // review becomes public. Payload carries no reviewer PII beyond
     // what the storefront already shows.
     if (next === "approved") {
-      void dispatchEvent(locals.content, {
-        event: "review.approved",
-        payload: {
-          reviewId: id,
-          productId: before.productId,
-          rating: before.rating,
-          verified: before.verified === 1,
-        },
-      });
+      background(
+        platform,
+        dispatchEvent(locals.content, {
+          event: "review.approved",
+          payload: {
+            reviewId: id,
+            productId: before.productId,
+            rating: before.rating,
+            verified: before.verified === 1,
+          },
+        }),
+      );
     }
     return { ok: true };
   },

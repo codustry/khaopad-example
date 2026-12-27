@@ -18,7 +18,9 @@ import { drizzle } from "drizzle-orm/d1";
 import { eq, inArray } from "drizzle-orm";
 import { hasRole } from "$lib/server/auth/permissions";
 import { logAudit } from "$lib/server/audit";
+import { resolveOrigin } from "$lib/seo";
 import { slugify } from "$lib/utils";
+import { recordSlugChange } from "$lib/server/seo/redirects";
 import { ShopService } from "$plugins/shop/service";
 import {
   shopCollectionLocalizations,
@@ -26,12 +28,18 @@ import {
   shopCollections,
   shopProductLocalizations,
 } from "$plugins/shop/schema";
+import { membersInOrder } from "$lib/server/shop/admin-products";
 import type { Actions, PageServerLoad } from "./$types";
 
 const STATUSES = ["draft", "active", "archived"] as const;
 type CollectionStatus = (typeof STATUSES)[number];
 
-export const load: PageServerLoad = async ({ locals, platform, params }) => {
+export const load: PageServerLoad = async ({
+  locals,
+  platform,
+  params,
+  url,
+}) => {
   if (!locals.user) throw redirect(302, "/admin/login");
   if (!hasRole(locals.user, "editor")) {
     throw error(
@@ -65,24 +73,34 @@ export const load: PageServerLoad = async ({ locals, platform, params }) => {
       .all(),
     // Same cap the index uses — the membership picker is a checkbox
     // list, not a paginated search.
-    svc.listProducts({ limit: 200 }),
+    svc.listProducts({ limit: 200, locale: locals.locale ?? "en" }),
   ]);
 
   const byLocale: Record<
     string,
-    { title: string; descriptionMarkdown: string | null }
+    {
+      title: string;
+      descriptionMarkdown: string | null;
+      seoTitle: string | null;
+      seoDescription: string | null;
+    }
   > = {};
   for (const l of localizations) {
     byLocale[l.locale] = {
       title: l.title,
       descriptionMarkdown: l.descriptionMarkdown,
+      seoTitle: l.seoTitle,
+      seoDescription: l.seoDescription,
     };
   }
 
   // Members may include products outside the 200 the picker loaded, so
   // resolve their titles separately rather than silently dropping them
   // from the "products in this collection" list.
-  const memberIds = members.map((m) => m.productId);
+  // Stored order: the editor posts members back in this order, and the
+  // save numbers them from it (a plain query returns them by product id).
+  const ordered = membersInOrder(members);
+  const memberIds = ordered.map((m) => m.productId);
   const knownIds = new Set(allProducts.map((p) => p.id));
   const missingIds = memberIds.filter((id) => !knownIds.has(id));
   const extraTitles = missingIds.length
@@ -100,24 +118,31 @@ export const load: PageServerLoad = async ({ locals, platform, params }) => {
   const titleById = new Map<string, string>(
     allProducts.map((p) => [p.id, p.title || p.slug]),
   );
+  const adminLocale = locals.locale ?? "en";
   for (const t of extraTitles) {
-    if (t.locale === "en" || !titleById.has(t.productId)) {
+    const current = titleById.get(t.productId);
+    if (t.locale === adminLocale || current === undefined) {
       titleById.set(t.productId, t.title);
     }
   }
 
-  const products = members
-    .slice()
-    .sort((a, b) => a.position - b.position)
-    .map((m) => ({
-      id: m.productId,
-      title: titleById.get(m.productId) ?? m.productId,
-      position: m.position,
-    }));
+  const products = ordered.map((m) => ({
+    id: m.productId,
+    title: titleById.get(m.productId) ?? m.productId,
+    position: m.position,
+  }));
+
+  // Search-listing preview context for SeoPanel.
+  const settings = await locals.content.getSettings().catch(() => null);
 
   return {
     collection,
     localizations: byLocale,
+    seoContext: {
+      origin: resolveOrigin(url, env.PUBLIC_SITE_URL),
+      siteName: settings?.siteName ?? "",
+      titleTemplate: settings?.seoTitleTemplate ?? "",
+    },
     products,
     memberIds,
     allProducts: allProducts.map((p) => ({
@@ -149,6 +174,16 @@ export const actions: Actions = {
     const slugInput = String(fd.get("slug") ?? "").trim();
     const statusInput = String(fd.get("status") ?? "draft");
     const productIds = fd.getAll("productIds").map(String).filter(Boolean);
+    // Search-engine listing overrides (0051), per locale.
+    const seoText = (key: string, max: number) =>
+      String(fd.get(key) ?? "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, max) || null;
+    const seoTitleEn = seoText("seo_title_en", 200);
+    const seoDescEn = seoText("seo_description_en", 500);
+    const seoTitleTh = seoText("seo_title_th", 200);
+    const seoDescTh = seoText("seo_description_th", 500);
 
     // English is required for the same reason it is at create time: the
     // slug derives from it, and slugs are English-only ASCII.
@@ -202,6 +237,11 @@ export const actions: Actions = {
         slug,
         status,
         updatedAt: now,
+        // SEO is edited per locale now (seeded from these legacy
+        // columns), so clear them: otherwise an emptied override would
+        // fall back to the old shared value on the storefront.
+        seoTitle: null,
+        seoDescription: null,
         // Stamp publishedAt on the first activation; keep the original
         // timestamp afterwards so "published on" stays historical.
         publishedAt:
@@ -210,6 +250,9 @@ export const actions: Actions = {
             : existing.publishedAt,
       })
       .where(eq(shopCollections.id, params.id));
+
+    // A renamed collection keeps its old URL alive with a 301.
+    await recordSlugChange(db, "/collections", existing.slug, slug);
 
     // Localizations: delete-then-insert on the (collectionId, locale)
     // PK. A cleared Thai title removes the row rather than storing an
@@ -224,6 +267,8 @@ export const actions: Actions = {
         locale: "en",
         title: titleEn,
         descriptionMarkdown: descEn || null,
+        seoTitle: seoTitleEn,
+        seoDescription: seoDescEn,
       },
       ...(titleTh
         ? [
@@ -232,6 +277,8 @@ export const actions: Actions = {
               locale: "th",
               title: titleTh,
               descriptionMarkdown: descTh || null,
+              seoTitle: seoTitleTh,
+              seoDescription: seoDescTh,
             },
           ]
         : []),

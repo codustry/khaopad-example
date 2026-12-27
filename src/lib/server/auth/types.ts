@@ -5,11 +5,7 @@
  * `editor`) excludes customers without further changes.
  */
 export type UserRole =
-  | "super_admin"
-  | "admin"
-  | "editor"
-  | "author"
-  | "customer";
+  "super_admin" | "admin" | "editor" | "author" | "customer";
 
 export interface AuthUser {
   id: string;
@@ -18,6 +14,11 @@ export interface AuthUser {
   emailVerified: boolean;
   image: string | null;
   role: UserRole;
+  /**
+   * Admin UI language chosen in Admin → Profile or the header menu
+   * (`users.admin_locale`). Null: follow the cookie / browser / default.
+   */
+  adminLocale?: string | null;
   createdAt: string;
   updatedAt: string;
 }

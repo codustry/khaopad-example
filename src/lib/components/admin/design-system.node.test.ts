@@ -61,30 +61,39 @@ describe("admin design system", () => {
     expect(shelled.length).toBeGreaterThan(30);
   });
 
-  it("keeps `form` a fixed reading measure, and lets layout widths scale (#195)", () => {
-    // A downstream measured 384px (23%) dead space at 1920px on `wide`
-    // pages and 640px (38%) on `default`; 19 data-table pages scrolled
-    // horizontally inside a container short of the window. The two
-    // LAYOUT widths must therefore not be fixed pixel caps.
+  it("caps and centres the three page widths (layout audit, supersedes #195)", () => {
+    // The kit width system: narrow / default / wide, each a fixed cap
+    // from the --admin-page-* tokens, centred beside the sidebar. #195
+    // made `default`/`wide` fluid and left-anchored; a sweep of every
+    // admin screen then measured a dozen content widths and two anchors,
+    // so the same admin felt different from page to page. The table
+    // still gets 1400px (about 85% of the space beside the sidebar at
+    // 1920px). See PageShell.svelte.
     const shell = readFileSync(
       join(process.cwd(), "src/lib/components/admin/PageShell.svelte"),
       "utf8",
     );
-    expect(shell).toMatch(/form:\s*"max-w-2xl"|form:\s*'max-w-2xl'/);
-    expect(shell).not.toMatch(/wide:\s*['"]max-w-7xl['"]/);
-    expect(shell).not.toMatch(/default:\s*['"]max-w-5xl['"]/);
-    // …and the left-anchor decision this fix must NOT undo: centering
-    // put a ~500px gap between sidebar and content (see the file's own
-    // comment). The container's class list must stay un-centered — the
-    // prose above legitimately mentions mx-auto, so assert on the cn()
-    // call rather than the whole file.
-    const container = shell.slice(shell.indexOf("<div class={cn("));
-    expect(container).not.toMatch(/mx-auto/);
+    expect(shell).toMatch(/narrow:\s*'max-w-\[var\(--admin-page-narrow\)\]'/);
+    expect(shell).toMatch(/default:\s*'max-w-\[var\(--admin-page-default\)\]'/);
+    expect(shell).toMatch(/wide:\s*'max-w-\[var\(--admin-page-wide\)\]'/);
+    expect(shell).not.toMatch(/max-w-none/);
+    const column = shell.slice(shell.indexOf("data-admin-page"));
+    expect(column).toMatch(/mx-auto/);
+    const css = readFileSync(join(process.cwd(), "src/app.css"), "utf8");
+    expect(css).toMatch(/--admin-page-narrow:\s*42rem/);
+    expect(css).toMatch(/--admin-page-default:\s*62\.5rem/);
+    expect(css).toMatch(/--admin-page-wide:\s*87\.5rem/);
   });
 
-  it("routes every page through PageShell", () => {
+  it("routes every page through the kit <Page>", () => {
+    // `Page` renders PageShell + PageHeader itself; `TaxonomyIndex`
+    // renders it for categories and tags, `ProductForm` for the product
+    // pages. The stricter root/width rules live in page-layout.node.test.ts.
     const missing = shelled
-      .filter((p) => !read(p).includes("PageShell"))
+      .filter(
+        (p) =>
+          !/<Page[\s>]|<TaxonomyIndex[\s>]|<ProductForm[\s>]/.test(read(p)),
+      )
       .map(rel);
     expect(missing).toEqual([]);
   });
@@ -136,6 +145,150 @@ describe("admin design system", () => {
   });
 });
 
+// ─── Admin redesign PR1: tokens, type floor, status labels, confirms ──
+
+/** Every admin component and route file (svelte + ts), for text rules. */
+function adminSources(): string[] {
+  const acc: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (/\.svelte$/.test(entry.name)) acc.push(full);
+    }
+  };
+  walk(ADMIN_ROUTES);
+  walk(COMPONENTS);
+  return acc;
+}
+
+describe("document titles", () => {
+  it("every admin page sets a <title> (axe document-title)", () => {
+    // Without one the browser tab shows the URL, and screen readers
+    // announce nothing on navigation. Every shop page shipped without.
+    const offenders = pages
+      .filter(
+        (p) =>
+          !/<svelte:head>[\s\S]*?<title>[\s\S]*?<\/title>[\s\S]*?<\/svelte:head>/.test(
+            read(p),
+          ),
+      )
+      .map(rel);
+    expect(offenders).toEqual([]);
+  });
+});
+
+describe("admin type floor", () => {
+  it("never sets text below 12px", () => {
+    // 10px Thai loses its tone marks (AUDIT S9); 12px is the admin floor.
+    const offenders = adminSources()
+      .filter((p) => /text-\[(?:[0-9]|1[01])px\]/.test(read(p)))
+      .map(rel);
+    expect(offenders).toEqual([]);
+  });
+});
+
+describe("admin surface tokens", () => {
+  const css = readFileSync(
+    new URL("../../../app.css", import.meta.url).pathname,
+    "utf8",
+  );
+  const layout = readFileSync(join(ADMIN_ROUTES, "+layout.svelte"), "utf8");
+
+  it("scopes the admin palette to [data-surface=admin], light and dark", () => {
+    expect(css).toMatch(/\[data-surface="admin"\]\s*\{/);
+    expect(css).toMatch(/\.dark \[data-surface="admin"\]\s*\{/);
+  });
+
+  it("sets its own font, background and colour so deployment CSS cannot leak in", () => {
+    // app.head.html (deployment-owned) is shared by both surfaces, so a
+    // storefront stylesheet's `body { … }` reaches the admin unless the
+    // admin root sets these itself.
+    const block = css.slice(css.indexOf('[data-surface="admin"] {'));
+    const body = block.slice(0, block.indexOf("\n  }\n"));
+    expect(body).toMatch(/font-family:\s*var\(--font-sans\)/);
+    expect(body).toMatch(/background-color:\s*var\(--color-background\)/);
+    expect(body).toMatch(/color:\s*var\(--color-foreground\)/);
+    expect(body).toMatch(/--radius:/);
+  });
+
+  it("leaves @theme (the storefront's values) to the storefront", () => {
+    // Admin values must live only under [data-surface="admin"]; the
+    // @theme block is what (www) and operator theme tokens build on.
+    const theme = css.slice(css.indexOf("@theme {"), css.indexOf("\n}\n"));
+    expect(theme).not.toMatch(/admin/);
+    expect(theme).toMatch(/--color-background: oklch\(1 0 0\);/);
+  });
+
+  it("wraps both layout branches in the admin surface", () => {
+    expect(layout.match(/<div data-surface="admin"/g)?.length).toBe(2);
+  });
+
+  it("keeps Thai free of tracking and uppercase in the admin", () => {
+    expect(css).toMatch(/\[data-surface="admin"\]:lang\(th\) \.uppercase/);
+    expect(css).toMatch(/letter-spacing:\s*normal/);
+  });
+});
+
+/**
+ * Route files still printing a status without the status map. Only
+ * ever shrinks: each per-screen PR moves its screens onto `domain=`.
+ */
+const RAW_STATUS_ALLOWED = new Set([
+  "/admin/comments/+page.svelte",
+  "/admin/content/[collection]/[id]/+page.svelte",
+  "/admin/content/[collection]/+page.svelte",
+  "/admin/settings/connections/+page.svelte",
+  "/admin/settings/secrets/+page.svelte",
+  "/admin/webhooks/+page.svelte",
+]);
+
+describe("status labels", () => {
+  it("StatusBadge in a route resolves its label (domain= or label=)", () => {
+    // A bare <StatusBadge status={x} /> prints the database value
+    // ("active", "paid"): the inconsistency AUDIT X7 documents.
+    const offenders = pages
+      .concat(adminSources().filter((p) => !p.endsWith("+page.svelte")))
+      .filter((p) => p.includes("/routes/"))
+      .filter((p) => !RAW_STATUS_ALLOWED.has(rel(p)))
+      .filter((p) => {
+        const tags = read(p).match(/<StatusBadge\b[^>]*>/g) ?? [];
+        return tags.some((t) => !/\b(domain|label)=/.test(t));
+      })
+      .map(rel);
+    expect(offenders).toEqual([]);
+  });
+});
+
+/**
+ * Route files still calling window.confirm(). Only ever shrinks; the
+ * per-screen PRs move each onto confirmAction() / ConfirmDialog.
+ */
+const CONFIRM_ALLOWED = new Set([
+  "/admin/articles/[id]/history/[versionId]/+page.svelte",
+  "/admin/shop/collections/[id]/+page.svelte",
+]);
+
+describe("confirmations", () => {
+  it("routes use confirmAction()/ConfirmDialog, not window.confirm()", () => {
+    const offenders = adminSources()
+      .filter((p) => p.includes("/routes/"))
+      .filter((p) => !CONFIRM_ALLOWED.has(rel(p)))
+      .filter((p) => /(?<![\w.$])confirm\(/.test(read(p)))
+      .map(rel);
+    expect(offenders).toEqual([]);
+  });
+
+  it("the allow-list holds no file that is already clean", () => {
+    // Keeps the list honest: a migrated screen must leave it.
+    const stale = [...CONFIRM_ALLOWED].filter((r) => {
+      const file = join(ADMIN_ROUTES, r.replace(/^\/admin\//, ""));
+      return !/(?<![\w.$])confirm\(/.test(readFileSync(file, "utf8"));
+    });
+    expect(stale).toEqual([]);
+  });
+});
+
 describe("barrel export cycle", () => {
   const barrel = readFileSync(join(COMPONENTS, "index.ts"), "utf8");
 
@@ -164,6 +317,13 @@ describe("barrel export cycle", () => {
       "PageHeader",
       "DataTable",
       "StatusBadge",
+      "Page",
+      "Card",
+      "ResourceLayout",
+      "SettingsLayout",
+      "ConfirmDialog",
+      "confirmAction",
+      "toast",
     ]) {
       expect(barrel).toContain(name);
     }

@@ -42,6 +42,28 @@ export type ChromeNavItem = {
 };
 
 /**
+ * Pick the menu a custom header/footer renders: the CMS menu when it has
+ * items, otherwise the theme's own code menu.
+ *
+ * The fallback is not optional. `primaryNav` / `footerNav` are empty both
+ * when an editor has not built (or has emptied) the menu and when loading
+ * it failed, and the two cannot be told apart from the props. A theme that
+ * renders only the CMS menu ships a site with no navigation in either case;
+ * one that renders only its code menu leaves `/admin/navigation` doing
+ * nothing. Render `resolveNav(props.primaryNav, FALLBACK)` instead.
+ *
+ * Whole-menu replacement, never a merge: appending CMS items after
+ * hardcoded links lets an editor add a link but never rename, reorder or
+ * remove the existing ones.
+ */
+export function resolveNav<T>(
+  cmsItems: readonly T[] | null | undefined,
+  fallbackItems: readonly T[],
+): readonly T[] {
+  return cmsItems && cmsItems.length > 0 ? cmsItems : fallbackItems;
+}
+
+/**
  * Props the header component receives. Everything is pre-resolved by the
  * layout — a theme renders, it does not re-derive.
  *
@@ -55,6 +77,12 @@ export type SiteHeaderProps = {
   logoMediaId: string | null;
   primaryNav: readonly ChromeNavItem[];
   hasCareers: boolean;
+  /**
+   * v5.1: false while the optional shop plugin is switched off. A header
+   * should then render no Shop link, cart or account icon: those routes
+   * 404 on a site without a shop. Optional; absent means true.
+   */
+  hasShop?: boolean;
   cartItemCount: number;
   /** Locale-swapped version of the current URL, query string preserved. */
   alternateHref: string;
@@ -63,6 +91,8 @@ export type SiteHeaderProps = {
 export type SiteFooterProps = {
   locale: string;
   footerNav: readonly ChromeNavItem[];
+  /** The site's name for the copyright line (v5.1, optional). */
+  siteName?: string;
 };
 
 /**
@@ -78,6 +108,17 @@ export type HomePageProps = {
   data: {
     locale: string;
     hero: { title: string | null; subtitle: string | null };
+    /**
+     * Whatever the deployment's `setHomeLoader` returned (see
+     * `$lib/server/home-loader`): `undefined` when no loader is registered,
+     * `null` when it threw. Typed `unknown` — a deployment narrows it.
+     */
+    deployment?: unknown;
+    /**
+     * v5.1: collections, newest products and latest articles for the
+     * default home (see `$lib/server/home-featured`). Optional.
+     */
+    featured?: import("$lib/server/home-featured").HomeFeatured;
     /** The load may return more (seo etc.); a home component ignores extras. */
     [key: string]: unknown;
   };

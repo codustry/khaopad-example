@@ -23,7 +23,7 @@ export const load: PageServerLoad = async ({ locals, platform }) => {
   // collections, which is the less useful half of the feature.
   const [collections, products] = await Promise.all([
     svc.listCollectionsForAdmin(locale),
-    svc.listProducts({ limit: 200 }),
+    svc.listProducts({ limit: 200, locale: locals.locale ?? "en" }),
   ]);
 
   return { collections, products };
@@ -40,9 +40,7 @@ export const actions: Actions = {
     const titleTh = String(form.get("titleTh") ?? "").trim();
     const slug = String(form.get("slug") ?? "").trim();
     const status = String(form.get("status") ?? "draft") as
-      | "draft"
-      | "active"
-      | "archived";
+      "draft" | "active" | "archived";
     const productIds = form.getAll("productIds").map(String).filter(Boolean);
 
     const env = platform?.env;

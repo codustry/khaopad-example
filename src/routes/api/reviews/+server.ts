@@ -29,12 +29,15 @@ import { logAudit } from "$lib/server/audit";
 import { ShopService } from "$plugins/shop/service";
 import { ReviewService, validateReviewPayload } from "$plugins/reviews/service";
 import type { RequestHandler } from "./$types";
+import { requireShopEnabled } from "$lib/server/plugins/enabled";
 
 export const POST: RequestHandler = async ({
+  locals,
   request,
   platform,
   getClientAddress,
 }) => {
+  await requireShopEnabled(locals);
   const env = platform?.env;
   if (!env) throw error(503, "Platform not ready");
 
@@ -82,7 +85,7 @@ export const POST: RequestHandler = async ({
   let ipHash: string | undefined;
   try {
     const ip = getClientAddress();
-    if (ip) ipHash = await hashIp(ip);
+    if (ip) ipHash = await hashIp(ip, platform?.env?.BETTER_AUTH_SECRET);
   } catch {
     // getClientAddress may throw in dev preview — skip the check
   }

@@ -1,8 +1,9 @@
 <script lang="ts">
+	import * as m from '$lib/paraglide/messages';
+	import { adminBrand } from '$lib/components/admin/admin-title';
 	import { enhance } from '$app/forms';
 	import { Button, Input } from '$lib/components/ui';
-	import { PageShell, PageHeader } from '$lib/components/admin';
-	import { Plug } from 'lucide-svelte';
+	import { Page } from '$lib/components/admin';
 	import type { PageData, ActionData } from './$types';
 
 	let { data, form }: { data: PageData; form: ActionData } = $props();
@@ -11,14 +12,17 @@
 	let submitting = $state(false);
 </script>
 
-<PageShell width="form">
-	<PageHeader
-		title="Hello plugin"
-		description="Reference plugin for the v3.0 plugin runtime. Sends a ping, logs an audit action, fires the hello.pinged webhook event."
-		icon={Plug}
-	/>
+<svelte:head>
+	<title>{m.admin_hello_title()} — {adminBrand()}</title>
+</svelte:head>
 
-	<div class="space-y-6">
+<Page
+	width="narrow"
+	title={m.admin_hello_title()}
+	description="Reference plugin for the v3.0 plugin runtime. Sends a ping, logs an audit action, fires the hello.pinged webhook event."
+>
+
+	<div class="space-y-[var(--admin-space-section)]">
 	<form
 		method="POST"
 		action="?/ping"
@@ -44,7 +48,7 @@
 	</form>
 
 	{#if form?.error}
-		<p class="text-sm text-destructive">{form.error}</p>
+		<p role="alert" class="text-sm text-destructive">{form.error}</p>
 	{/if}
 	{#if form?.success}
 		<p class="text-sm text-green-700 dark:text-green-300">Sent ✓</p>
@@ -70,4 +74,4 @@
 		{/if}
 	</section>
 	</div>
-</PageShell>
+</Page>

@@ -1,6 +1,9 @@
+import { dbErrorMessage } from "$lib/db-error";
 import { error, fail, redirect } from "@sveltejs/kit";
+import { dev } from "$app/environment";
 import { canManageSettings } from "$lib/server/auth/permissions";
 import { logAudit } from "$lib/server/audit";
+import { titleTemplateError } from "$lib/seo/title-template";
 import { listEnabledPlugins } from "$lib/plugins/runtime";
 import {
   OPTIONAL_PLUGIN_SLUGS,
@@ -17,14 +20,20 @@ import type { Actions, PageServerLoad } from "./$types";
  * point of putting the flag in the manifest instead of in each site's
  * sidebar edits.
  */
+const DEV_ONLY_PLUGINS = new Set(["hello"]);
+
 function listOptionalPlugins() {
-  return listEnabledPlugins()
-    .filter((p) => p.optional)
-    .map((p) => ({
-      slug: p.slug,
-      name: p.name,
-      description: p.description ?? "",
-    }));
+  return (
+    listEnabledPlugins()
+      .filter((p) => p.optional)
+      // The reference plugin is a developer demo: offered only in dev.
+      .filter((p) => dev || !DEV_ONLY_PLUGINS.has(p.slug))
+      .map((p) => ({
+        slug: p.slug,
+        name: p.name,
+        description: p.description ?? "",
+      }))
+  );
 }
 
 export const load: PageServerLoad = async ({ locals }) => {
@@ -65,6 +74,12 @@ export const actions: Actions = {
 
     const form = await request.formData();
     const siteName = String(form.get("site_name") ?? "").trim();
+    // SEO title template for resource pages, e.g. "{title} | {site}".
+    // Rendered as text in <title>, never as markup; only length and the
+    // {title} placeholder are checked.
+    const seoTitleTemplate = String(form.get("seo_title_template") ?? "")
+      .replace(/\s+/g, " ")
+      .trim();
     const defaultLocale = String(form.get("default_locale") ?? "").trim();
     const supportedLocalesRaw = String(
       form.get("supported_locales") ?? "",
@@ -97,8 +112,7 @@ export const actions: Actions = {
     // operator can hard-disable without reaching this form.
     const telemetryEnabled = form.get("telemetry_enabled") === "on";
     // v3.16 (C4): operator email for new-paid-order notifications.
-    // Empty = channel off (LINE Notify is configured separately in the
-    // secrets portal).
+    // Empty = notifications off.
     const shopNotifyEmail = String(form.get("shop_notify_email") ?? "").trim();
     // v3.17 (D5): merchant identity for the finance report header —
     // ใบกำกับภาษี groundwork. Both optional; free-text on purpose (the
@@ -147,6 +161,15 @@ export const actions: Actions = {
     );
 
     if (!siteName) return fail(400, { error: "Site name is required." });
+    const templateError = titleTemplateError(seoTitleTemplate);
+    if (templateError) {
+      return fail(400, {
+        error:
+          templateError === "too_long"
+            ? "Title template must be 120 characters or fewer."
+            : "Title template must contain {title}, e.g. {title} | {site}.",
+      });
+    }
     // Strict hex gate: this value lands inside an inline style
     // attribute on the public layout's root element, so nothing but
     // #rgb/#rrggbb may ever pass (no CSS injection surface).
@@ -210,6 +233,7 @@ export const actions: Actions = {
     try {
       await locals.content.updateSettings({
         siteName,
+        seoTitleTemplate: seoTitleTemplate || undefined,
         // The Locale union is narrow ("en" | "th") in our project today.
         // We trust the supported-locales validation above and cast.
         defaultLocale: defaultLocale as "en" | "th",
@@ -267,7 +291,10 @@ export const actions: Actions = {
       });
     } catch (err) {
       return fail(500, {
-        error: err instanceof Error ? err.message : "Failed to save settings",
+        error:
+          err instanceof Error
+            ? dbErrorMessage(err)
+            : "Failed to save settings",
       });
     }
 

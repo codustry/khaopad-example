@@ -1,12 +1,14 @@
 <script lang="ts">
 	import { goto, invalidate } from '$app/navigation';
 	import { page } from '$app/state';
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { track } from '$lib/analytics/track';
+	import { catalogItemId, satangToMajor, trackPixel } from '$lib/marketing/pixels';
 	import { localePath } from '$lib/i18n';
 	import * as m from '$lib/paraglide/messages';
 	import { formatSatang, type Satang } from '$plugins/shop/money';
 	import RecentlyViewed from '$lib/components/shop/RecentlyViewed.svelte';
+	import ShopImage from '$lib/components/shop/ShopImage.svelte';
 	import ReviewsSection from '$plugins/reviews/ReviewsSection.svelte';
 	import type { PageData } from './$types';
 
@@ -18,9 +20,36 @@
 	// Bindable variant selector — updates ?variant= without page reload
 	// via goto({ replaceState: true, noScroll: true }).
 	let selectedId = $state<string>(product.selectedVariantId);
+
+	// Gallery (0057): the server sends the ordered images, or the featured
+	// image alone. Index into it; reset if the list shrinks.
+	const gallery = $derived(product.images);
+	let activeImage = $state(0);
+	const activeImageIndex = $derived(activeImage < gallery.length ? activeImage : 0);
+	const heroImage = $derived(gallery[activeImageIndex] ?? null);
 	const selectedVariant = $derived(
 		product.variants.find((v) => v.id === selectedId) ?? product.variants[0],
 	);
+	// v5.1 SF-08: a pre-order / made-to-order variant is buyable at zero
+	// stock; only a variant that is neither is sold out.
+	const buyable = (v: { available: number; sellsWithoutStock?: boolean }) =>
+		v.available > 0 || Boolean(v.sellsWithoutStock);
+	const selectedBuyable = $derived(selectedVariant ? buyable(selectedVariant) : false);
+
+	// v5.1 SF-15: on phones a bar with the price and Add to cart sticks
+	// to the bottom once the page's own button scrolls out of view.
+	let buyButton = $state<HTMLElement | null>(null);
+	let buyButtonVisible = $state(true);
+	$effect(() => {
+		const el = buyButton;
+		if (!el || typeof IntersectionObserver === 'undefined') return;
+		const io = new IntersectionObserver(([entry]) => {
+			buyButtonVisible = entry.isIntersecting || entry.boundingClientRect.top > window.innerHeight;
+		});
+		io.observe(el);
+		return () => io.disconnect();
+	});
+	const priceLocale = $derived(data.locale === 'th' ? 'th' : 'en');
 
 	function onSelectVariant(id: string) {
 		selectedId = id;
@@ -52,6 +81,8 @@
 			variantId: selectedVariant.id,
 			priceSatang: selectedVariant.priceSatang,
 		});
+		// Consent-gated pixels (no-op without consent).
+		trackPixel('view_item', pixelPayload(selectedVariant));
 		try {
 			const referrer = document.referrer;
 			if (!referrer) return;
@@ -86,7 +117,28 @@
 	let bisEmail = $state('');
 	let bisBusy = $state(false);
 	let bisDone = $state(false);
+	let bisNeedsConfirm = $state(false);
 	let bisError = $state<string | null>(null);
+
+	// SvelteKit reuses this component when navigating from one product to
+	// another (e.g. "You may also like"), so per-product state must reset
+	// when the product changes, and selection must follow the new URL's
+	// ?variant (the server resolves it into selectedVariantId).
+	$effect(() => {
+		const next = product.selectedVariantId;
+		void product.id;
+		untrack(() => {
+			selectedId = next;
+			adding = false;
+			added = false;
+			addError = null;
+			bisEmail = '';
+			bisBusy = false;
+			bisDone = false;
+			bisNeedsConfirm = false;
+			bisError = null;
+		});
+	});
 
 	async function subscribeBackInStock(event: Event) {
 		event.preventDefault();
@@ -108,15 +160,26 @@
 				})
 			});
 			if (!res.ok) {
-				bisError = m.shop_bis_error();
+				bisError = res.status === 429 ? m.shop_err_rate_limited() : m.shop_bis_error();
 				return;
 			}
+			const out = (await res.json().catch(() => ({}))) as { confirmationRequired?: boolean };
+			bisNeedsConfirm = out.confirmationRequired === true;
 			bisDone = true;
 		} catch {
 			bisError = m.shop_bis_error();
 		} finally {
 			bisBusy = false;
 		}
+	}
+
+	function pixelPayload(v: { id: string; sku?: string | null; priceSatang: number }) {
+		const price = satangToMajor(v.priceSatang);
+		return {
+			currency: 'THB',
+			value: price,
+			items: [{ id: catalogItemId(v), name: localization.title, price, quantity: 1 }],
+		};
 	}
 
 	async function addToCart() {
@@ -154,6 +217,7 @@
 				return;
 			}
 			added = true;
+			trackPixel('add_to_cart', pixelPayload(selectedVariant));
 			// Refresh the layout's cart badge — the layout load `depends`
 			// on this key, so the header count updates without a reload.
 			await invalidate('/api/shop/cart');
@@ -175,8 +239,12 @@
 	{@html '<script type="application/ld+json">' + data.jsonLd + '<' + '/script>'}
 </svelte:head>
 
-<article class="mx-auto max-w-3xl px-6 py-10">
-	<header class="mb-6 space-y-2">
+<article class="mx-auto max-w-6xl px-4 pt-8 pb-24 sm:px-6 sm:pt-10 lg:pb-10">
+	<!-- v5.1 SF-15: gallery left, buy box right from lg up, so Add to cart
+	     sits above the fold on a desktop screen. Phones keep one column:
+	     title, gallery, price, options, Add to cart, description. -->
+	<div class="lg:grid lg:grid-cols-2 lg:items-start lg:gap-x-12">
+	<header class="mb-6 space-y-2 lg:col-start-2 lg:row-start-1">
 		<h1 class="text-3xl font-semibold tracking-tight">
 			{localization.title}
 		</h1>
@@ -191,16 +259,52 @@
 		{/if}
 	</header>
 
-	{#if product.featuredMediaId}
-		<img
-			src={`/api/media/${product.featuredMediaId}`}
-			alt={localization.title}
-			width="640"
-			height="640"
-			class="mb-8 aspect-square w-full max-w-md rounded-lg border border-border object-cover"
-		/>
+	{#if heroImage}
+		<div class="mb-8 max-w-md space-y-3 lg:sticky lg:top-6 lg:col-start-1 lg:row-span-6 lg:row-start-1 lg:max-w-none">
+			<!-- The LCP element: loaded eagerly with high fetch priority.
+			     Keyed so switching images swaps the element, not just src. -->
+			{#key heroImage.mediaId}
+				<ShopImage
+					mediaId={heroImage.mediaId}
+					alt={heroImage.alt || localization.title}
+					sizes="(min-width: 480px) 448px, 100vw"
+					width={640}
+					height={640}
+					priority
+					class="aspect-square w-full rounded-lg border border-border object-cover"
+				/>
+			{/key}
+			{#if gallery.length > 1}
+				<ul class="flex flex-wrap gap-2" aria-label={m.shop_gallery_label()}>
+					{#each gallery as image, i (image.mediaId)}
+						<li>
+							<button
+								type="button"
+								onclick={() => (activeImage = i)}
+								aria-pressed={i === activeImageIndex}
+								aria-label={m.shop_gallery_show_image({ n: String(i + 1), total: String(gallery.length) })}
+								class="block h-16 w-16 overflow-hidden rounded-md border-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring {i ===
+								activeImageIndex
+									? 'border-foreground'
+									: 'border-transparent hover:border-border'}"
+							>
+								<ShopImage
+									mediaId={image.mediaId}
+									alt=""
+									sizes="64px"
+									width={64}
+									height={64}
+									class="h-full w-full object-cover"
+								/>
+							</button>
+						</li>
+					{/each}
+				</ul>
+			{/if}
+		</div>
 	{/if}
 
+	<div class="lg:col-start-2">
 	<section class="mb-8 space-y-4">
 		<div class="flex items-baseline gap-3">
 			<span class="text-2xl font-semibold tabular-nums">
@@ -214,10 +318,14 @@
 		</div>
 
 		{#if selectedVariant.available > 0}
-			<p class="text-sm text-green-700">
+			<p class="text-sm text-green-800 dark:text-green-400">
 				{selectedVariant.available > 10
 					? m.shop_in_stock()
 					: m.shop_only_n_left({ count: selectedVariant.available })}
+			</p>
+		{:else if selectedBuyable}
+			<p class="text-sm text-muted-foreground" data-testid="preorder-note">
+				{m.shop_preorder_note()}
 			</p>
 		{:else}
 			<p class="text-sm text-destructive">{m.shop_sold_out()}</p>
@@ -227,7 +335,9 @@
 			{#key selectedVariant.id}
 				<div class="max-w-sm rounded-md border border-border p-3">
 					{#if bisDone}
-						<p class="text-sm text-green-700">{m.shop_bis_success()}</p>
+						<p class="text-sm text-green-800 dark:text-green-400">
+							{bisNeedsConfirm ? m.shop_bis_check_email() : m.shop_bis_success()}
+						</p>
 					{:else}
 						<p class="mb-2 text-sm font-medium">{m.shop_bis_title()}</p>
 						<form onsubmit={subscribeBackInStock} class="flex gap-2">
@@ -237,12 +347,12 @@
 								placeholder={m.shop_bis_email_placeholder()}
 								required
 								autocomplete="email"
-								class="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+								class="h-11 w-full rounded-md border border-input bg-background px-3 text-base sm:h-9 sm:text-sm"
 							/>
 							<button
 								type="submit"
 								disabled={bisBusy}
-								class="h-9 shrink-0 rounded-md bg-primary px-3 text-sm font-medium text-primary-foreground disabled:opacity-50"
+								class="h-11 shrink-0 rounded-md sm:h-9 bg-primary px-3 text-sm font-medium text-primary-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:opacity-50"
 							>
 								{m.shop_bis_submit()}
 							</button>
@@ -312,37 +422,40 @@
 					<button
 						type="button"
 						onclick={() => onSelectVariant(variant.id)}
-						class="rounded-md border px-3 py-2 text-sm transition-colors {selectedId ===
+						class="min-h-11 rounded-md border px-3 py-2 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 sm:min-h-0 {selectedId ===
 						variant.id
 							? 'border-primary bg-primary text-primary-foreground'
-							: 'border-input hover:bg-muted'} {variant.available === 0
+							: 'border-input hover:bg-muted'} {!buyable(variant)
 							? 'opacity-60 line-through'
 							: ''}"
 						aria-pressed={selectedId === variant.id}
 					>
 						{variant.titleCached || 'Default'}
+						{#if !buyable(variant)}
+							<span class="sr-only">{m.shop_variant_sold_out_sr()}</span>
+						{/if}
 					</button>
 				{/each}
 			</div>
 		</section>
 	{/if}
 
-	{#if data.descriptionHtml}
-		<section class="prose prose-sm max-w-none dark:prose-invert">
-			<!-- eslint-disable-next-line svelte/no-at-html-tags -- admin-authored markdown rendered server-side by marked; same trust model as blog/pages bodies (authoring is role-gated). Not visitor input. -->
-			{@html data.descriptionHtml}
-		</section>
-	{/if}
-
-	<footer class="mt-10 border-t border-border pt-6">
+	<div class="mb-8">
 		<div class="flex flex-wrap items-center gap-3">
 			<button
+				bind:this={buyButton}
 				type="button"
 				onclick={addToCart}
-				disabled={adding || !selectedVariant}
-				class="h-11 rounded-md bg-primary px-6 text-sm font-medium text-primary-foreground disabled:opacity-50 sm:h-10"
+				disabled={adding || !selectedVariant || !selectedBuyable}
+				class="h-11 w-full rounded-md bg-primary px-6 text-sm font-medium text-primary-foreground disabled:opacity-50 sm:w-auto"
 			>
-				{adding ? m.shop_adding() : m.shop_add_to_cart()}
+				{adding
+					? m.shop_adding()
+					: !selectedBuyable
+						? m.shop_sold_out()
+						: selectedVariant.available > 0
+							? m.shop_add_to_cart()
+							: m.shop_preorder_add()}
 			</button>
 			{#if added}
 				<a href={localePath(data.locale, '/cart')} class="text-sm underline">
@@ -350,10 +463,45 @@
 				</a>
 			{/if}
 		</div>
-		{#if addError}
-			<p class="mt-3 text-sm text-destructive">{addError}</p>
-		{/if}
-	</footer>
+		<!-- Announced to screen readers: the add result has no other cue. -->
+		<p role="status" aria-live="polite" class="mt-3 text-sm {addError ? 'text-destructive' : 'sr-only'}">
+			{addError ?? (added ? m.shop_added_to_cart_sr() : '')}
+		</p>
+	</div>
+	{#if data.descriptionHtml}
+		<section class="prose prose-sm max-w-none dark:prose-invert">
+			<!-- eslint-disable-next-line svelte/no-at-html-tags -- admin-authored markdown rendered server-side by renderMarkdown ($lib/markdown), which reduces raw HTML to an allowlist. -->
+			{@html data.descriptionHtml}
+		</section>
+	{/if}
+
+	</div>
+	</div>
+
+	<!-- Phones: sticky price + Add to cart once the button above is out of view. -->
+	{#if selectedVariant && selectedBuyable && !buyButtonVisible}
+		<div
+			class="fixed inset-x-0 bottom-0 z-30 border-t border-border bg-background/95 px-4 py-3 backdrop-blur lg:hidden"
+			data-testid="sticky-add-to-cart"
+		>
+			<div class="mx-auto flex max-w-3xl items-center gap-3">
+				<div class="min-w-0 flex-1">
+					<div class="truncate text-sm font-medium">{localization.title}</div>
+					<div class="text-sm tabular-nums text-muted-foreground">
+						{formatSatang(selectedVariant.priceSatang as Satang, priceLocale)}
+					</div>
+				</div>
+				<button
+					type="button"
+					onclick={addToCart}
+					disabled={adding}
+					class="h-11 shrink-0 rounded-md bg-primary px-5 text-sm font-medium text-primary-foreground disabled:opacity-50"
+				>
+					{adding ? m.shop_adding() : added ? m.shop_added_short() : m.shop_add_to_cart()}
+				</button>
+			</div>
+		</div>
+	{/if}
 
 	<!-- ─── You may also like (#160 A5) ─────────────────────────
 	     Server-ranked: order co-occurrence → same collection →
@@ -384,7 +532,7 @@
 									class="mb-2 aspect-square w-full rounded-md border border-border object-cover"
 								/>
 							{/if}
-							<div class="truncate text-sm font-medium">{item.title}</div>
+							<div class="line-clamp-2 text-sm font-medium">{item.title}</div>
 							{#if item.priceFromSatang != null}
 								<div class="mt-0.5 text-xs tabular-nums text-muted-foreground">
 									{formatSatang(item.priceFromSatang as Satang, data.locale === 'th' ? 'th' : 'en')}

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { cn } from '$lib/utils';
+	import { initials as initialsOf } from './initials';
 
 	type Props = {
 		name: string;
@@ -10,18 +11,11 @@
 
 	let { name, src = null, size = 'md', class: className = '' }: Props = $props();
 
-	const initials = $derived(
-		name
-			.trim()
-			.split(/\s+/)
-			.slice(0, 2)
-			.map((n) => n[0]?.toUpperCase() ?? '')
-			.join('') || '?',
-	);
+	const initials = $derived(initialsOf(name));
 
 	const sizeClass = $derived(
 		size === 'sm'
-			? 'h-7 w-7 text-[10px]'
+			? 'h-7 w-7 text-xs'
 			: size === 'lg'
 				? 'h-10 w-10 text-sm'
 				: 'h-8 w-8 text-xs',

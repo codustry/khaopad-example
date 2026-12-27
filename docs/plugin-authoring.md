@@ -45,7 +45,7 @@ Do registrations at **module load** (top of `index.ts`), not inside `onInit`. Th
 ```ts
 import { registerNavGroup } from "$lib/components/admin/sidebar-nav";
 import { registerWebhookEvent } from "$lib/server/content/types";
-import { CircleHelp } from "lucide-svelte";
+import { CircleHelp } from "@lucide/svelte";
 
 registerNavGroup({
   id: "hello",
@@ -84,7 +84,7 @@ export const helloPings = sqliteTable("hello_pings", {
 drizzle/<NNNN>_plugin_<slug>_<desc>.sql
 ```
 
-Check the latest numeric prefix in `drizzle/`, add 1, use that. Also add a matching entry to `drizzle/meta/_journal.json` so drizzle-kit tracks it:
+Check the latest numeric prefix in `drizzle/`, add 1, use that. Also add a matching entry to `drizzle/meta/_journal.json` so drizzle-kit tracks it. Its `idx` must equal the file's numeric prefix (drizzle-kit numbers the next generated migration `last idx + 1`; `drizzle-snapshot.node.test.ts` enforces this):
 
 ```json
 {
@@ -96,7 +96,9 @@ Check the latest numeric prefix in `drizzle/`, add 1, use that. Also add a match
 }
 ```
 
-Run `pnpm run db:migrate` (local) or `pnpm run db:migrate:remote` (prod) to apply.
+Plugin schema files are not in `drizzle.config.ts`, so a plugin-only migration needs no snapshot. If the migration also changes a table in `src/lib/server/content/schema.ts`, create it with `pnpm db:generate --custom --name <desc>` instead (see docs/CONTENT-MODEL.md), so the snapshot stays in step.
+
+Run `pnpm run db:migrate` (local) or `pnpm run db:migrate:remote:production` (prod) to apply.
 
 ## Routes
 
@@ -188,6 +190,30 @@ Three things follow automatically once the flag is set:
    `+server.ts` endpoints do **not** run layout loads — repeat the call
    inline there.
 
+4. **Storefront routes: gate inside the file, never by URL.** The admin
+   subtree above is engine-only, so a layout guard is safe there. Public
+   routes are different: sites replace engine routes with their own
+   files (a company catalogue at `/[locale]/products` that reads its own
+   tables), and a `products/+layout.server.ts` or a hooks prefix check
+   would 404 those pages too. The engine's shop storefront therefore
+   calls the gate at the top of each load, form action and endpoint:
+
+   ```ts
+   import { requireShopEnabled } from "$lib/server/plugins/enabled";
+
+   export const load: PageServerLoad = async ({ locals, platform }) => {
+     await requireShopEnabled(locals); // 404 while the shop is off
+     // ...
+   };
+   ```
+
+   A site that replaced the file has no such line, so its page keeps
+   working with the shop off. `requireShopEnabled` reads settings through
+   `requestSettings(locals)`, which the storefront layout shares, so the
+   gate adds no settings query to a page view. `isShopEnabled(locals)`
+   is the non-throwing form for pages that only hide a shop section
+   (search, blog product cards, the sitemap).
+
 Registration itself still happens at **module load**, unchanged: it
 cannot await a D1 read, and the sidebar must not render before plugin
 groups exist. The enabled set is applied when the nav snapshot is taken
@@ -196,7 +222,7 @@ SSR and hydration filter the same static registry with the same array.
 
 Also add the slug to `OPTIONAL_PLUGIN_SLUGS` in
 `src/lib/plugins/optional.ts`. That list is a hand-maintained mirror of
-the manifests (it must stay free of `lucide-svelte` so the client bundle
+the manifests (it must stay free of `@lucide/svelte` so the client bundle
 and unit tests can import it); `optional-plugins.node.test.ts` pins the
 two in sync.
 

@@ -34,6 +34,15 @@ import {
 import { BeamPaymentProvider } from "./beam";
 import { StripePaymentProvider } from "./stripe";
 import { getPaymentProvider, type PaymentProvider } from "./payment";
+import {
+  MANUAL_PROVIDER,
+  ManualPaymentProvider,
+  PROMPTPAY_DIRECT,
+  PromptpayDirectProvider,
+  promptpayDirectProblem,
+} from "./promptpay-direct";
+import { readPromptpayDirectSettings } from "./promptpay-direct.server";
+import { COD_METHOD, COD_PROVIDER, CodPaymentProvider } from "./cod";
 
 type BeamEnv = Record<string, unknown> & {
   DB: D1Database;
@@ -115,6 +124,15 @@ export async function resolveProviderForRequest(
   if (registered) return registered;
   if (name === "beam") return resolveBeamProvider(env);
   if (name === "stripe") return resolveStripeProvider(env);
+  // Offline rails: always resolvable so refunds of existing orders work
+  // even after the method is switched off (they never move money).
+  if (name === PROMPTPAY_DIRECT) {
+    return new PromptpayDirectProvider(
+      await readPromptpayDirectSettings(env.DB),
+    );
+  }
+  if (name === MANUAL_PROVIDER) return new ManualPaymentProvider();
+  if (name === COD_PROVIDER) return new CodPaymentProvider();
   return null;
 }
 
@@ -134,12 +152,54 @@ export async function resolveProviderForMethod(
   env: BeamEnv,
   method: string | undefined,
 ): Promise<PaymentProvider | null> {
+  // Direct PromptPay only when the owner switched it on with a valid ID
+  // and account name; never a silent fallback to a gateway (the buyer
+  // chose a bank transfer, not a card page).
+  // Cash on delivery is chosen at checkout/start (the fee is part of the
+  // total); /pay only re-confirms a COD order. Never a gateway.
+  if (method === COD_METHOD) return new CodPaymentProvider();
+  if (method === PROMPTPAY_DIRECT) {
+    const settings = await readPromptpayDirectSettings(env.DB);
+    return promptpayDirectProblem(settings)
+      ? null
+      : new PromptpayDirectProvider(settings);
+  }
   if (method === "card") {
     const stripe = await resolveProviderForRequest(env, "stripe");
     if (stripe) return stripe;
   }
   return resolveProviderForRequest(env, "beam");
 }
+
+/**
+ * Which gateway-backed checkout methods can actually take a payment right
+ * now. The storefront offers only these (v5.1 SF-01): listing PromptPay QR
+ * on a shop that never configured Beam made the DEFAULT choice fail after
+ * the order was already created.
+ *
+ *   - promptpay: needs Beam (the in-page QR / hosted link).
+ *   - card:      Stripe, or Beam's hosted link as the fallback.
+ *
+ * Direct PromptPay and cash on delivery are offline rails with their own
+ * settings; the checkout loader checks those separately.
+ */
+export async function availableGatewayMethods(
+  env: BeamEnv,
+): Promise<{ promptpay: boolean; card: boolean }> {
+  const [beam, stripe] = await Promise.all([
+    resolveProviderForRequest(env, "beam").catch(() => null),
+    resolveProviderForRequest(env, "stripe").catch(() => null),
+  ]);
+  return { promptpay: beam !== null, card: beam !== null || stripe !== null };
+}
+
+/**
+ * What a SHOPPER sees when no provider can take the payment. The detailed
+ * diagnosis (secret names, the admin path) is for the operator's logs and
+ * the admin payment-health card, never the storefront (v5.1 SF-01).
+ */
+export const PUBLIC_PROVIDER_UNAVAILABLE_MESSAGE =
+  "This payment method is not available right now. Please choose another one.";
 
 const PROVIDER_KEYS = {
   beam: ["BEAM_MERCHANT_ID", "BEAM_API_KEY", "BEAM_WEBHOOK_SECRET"],

@@ -20,9 +20,22 @@ import {
   listOrdersForCustomer,
   updateAddress,
 } from "$lib/server/account";
+import { CONSENT_COOKIE, parseConsent } from "$lib/consent";
+import {
+  consentRecordFor,
+  consentSettings,
+  getMarketingConsent,
+  NO_CHANNELS,
+  recordConsentEvent,
+  setMarketingConsent,
+  writeConsentCookie,
+} from "$lib/server/consent";
+import { requestIpHash } from "$lib/server/forms";
 import type { Actions, PageServerLoad } from "./$types";
+import { requireShopEnabled } from "$lib/server/plugins/enabled";
 
 export const load: PageServerLoad = async ({ locals, platform, params }) => {
+  await requireShopEnabled(locals);
   const locale = toLocale(params.locale);
   const env = platform?.env;
   if (!env) throw error(503, "Platform not ready");
@@ -31,12 +44,13 @@ export const load: PageServerLoad = async ({ locals, platform, params }) => {
     return { locale, account: null };
   }
 
-  const [orders, addresses] = await Promise.all([
+  const [orders, addresses, marketing] = await Promise.all([
     listOrdersForCustomer(env.DB, {
       email: locals.user.email,
       emailVerified: locals.user.emailVerified,
     }),
     listAddresses(env.DB, locals.user.id),
+    getMarketingConsent(env.DB, locals.user.email).catch(() => null),
   ]);
 
   return {
@@ -50,6 +64,12 @@ export const load: PageServerLoad = async ({ locals, platform, params }) => {
         createdAt: o.createdAt,
       })),
       addresses,
+      // PDPA: current per-channel marketing consent (default all off).
+      marketing: {
+        email: marketing?.email ?? false,
+        line: marketing?.line ?? false,
+        sms: marketing?.sms ?? false,
+      },
     },
   };
 };
@@ -70,6 +90,7 @@ function addressFromForm(fd: FormData) {
 
 export const actions: Actions = {
   addAddress: async ({ request, locals, platform }) => {
+    await requireShopEnabled(locals);
     if (!locals.user) return fail(401, { error: "Sign in first" });
     const env = platform?.env;
     if (!env) return fail(503, { error: "Platform not ready" });
@@ -83,6 +104,7 @@ export const actions: Actions = {
   },
 
   updateAddress: async ({ request, locals, platform }) => {
+    await requireShopEnabled(locals);
     if (!locals.user) return fail(401, { error: "Sign in first" });
     const env = platform?.env;
     if (!env) return fail(503, { error: "Platform not ready" });
@@ -99,7 +121,73 @@ export const actions: Actions = {
     return { success: true };
   },
 
+  // PDPA consent v2: change marketing channels. Each change is logged.
+  marketingConsent: async ({ request, locals, platform, getClientAddress }) => {
+    await requireShopEnabled(locals);
+    if (!locals.user) return fail(401, { error: "Sign in first" });
+    const env = platform?.env;
+    if (!env) return fail(503, { error: "Platform not ready" });
+    const fd = await request.formData();
+    const { policyVersion } = consentSettings(
+      await locals.content.getSettings().catch(() => null),
+    );
+    await setMarketingConsent(env.DB, {
+      email: locals.user.email,
+      userId: locals.user.id,
+      channels: {
+        email: fd.get("email") === "on",
+        line: fd.get("line") === "on",
+        sms: fd.get("sms") === "on",
+      },
+      policyVersion,
+      source: "account",
+      ipHash:
+        (await requestIpHash(getClientAddress, env.BETTER_AUTH_SECRET)) ?? null,
+    });
+    return { success: true, consentSaved: true };
+  },
+
+  // Withdraw everything in one step: every marketing channel and every
+  // optional cookie purpose. Both are logged; the cookie is rewritten so
+  // client-side tags stop on the next page.
+  withdrawAll: async ({ locals, platform, cookies, getClientAddress }) => {
+    await requireShopEnabled(locals);
+    if (!locals.user) return fail(401, { error: "Sign in first" });
+    const env = platform?.env;
+    if (!env) return fail(503, { error: "Platform not ready" });
+    const { policyVersion } = consentSettings(
+      await locals.content.getSettings().catch(() => null),
+    );
+    const ipHash =
+      (await requestIpHash(getClientAddress, env.BETTER_AUTH_SECRET)) ?? null;
+    await setMarketingConsent(env.DB, {
+      email: locals.user.email,
+      userId: locals.user.id,
+      channels: { ...NO_CHANNELS },
+      policyVersion,
+      source: "account",
+      ipHash,
+    });
+    const previous = parseConsent(cookies.get(CONSENT_COOKIE));
+    const record = consentRecordFor(
+      { analytics: false, marketing: false, personalisation: false },
+      policyVersion,
+      previous.id,
+    );
+    await recordConsentEvent(env.DB, {
+      userId: locals.user.id,
+      anonId: record.id,
+      purposes: { analytics: false, marketing: false, personalisation: false },
+      policyVersion,
+      source: "account",
+      ipHash,
+    });
+    writeConsentCookie(cookies, record);
+    return { success: true, withdrawn: true };
+  },
+
   deleteAddress: async ({ request, locals, platform }) => {
+    await requireShopEnabled(locals);
     if (!locals.user) return fail(401, { error: "Sign in first" });
     const env = platform?.env;
     if (!env) return fail(503, { error: "Platform not ready" });

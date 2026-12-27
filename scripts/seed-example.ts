@@ -161,8 +161,7 @@ The seafood version that rules Bangkok lunch menus. Prawn heads go in first — 
     titleTh: "ข้าวผัดสับปะรด",
     excerptEn:
       "Curry-gold rice with cashews, raisins, and juicy pineapple chunks.",
-    excerptTh:
-      "ข้าวผัดสีเหลืองทองกลิ่นผงกะหรี่ เม็ดมะม่วงหิมพานต์ ลูกเกด และสับปะรด",
+    excerptTh: "ข้าวผัดสีเหลืองทองกลิ่นผงกะหรี่ เม็ดมะม่วงหิมพานต์ ลูกเกด และสับปะรด",
     bodyEn: `# Pineapple Fried Rice
 
 A tourist favorite for a reason — the sweet/savory balance is perfect. Yellow curry powder does the color work.

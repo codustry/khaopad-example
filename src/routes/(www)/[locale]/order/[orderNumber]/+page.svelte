@@ -11,13 +11,29 @@
 		Truck,
 		Undo2,
 		ArrowRight,
-	} from 'lucide-svelte';
+		Landmark,
+		Banknote,
+		Copy,
+		Check,
+		Download,
+	} from '@lucide/svelte';
 	import { Button } from '$lib/components/ui';
 	import * as m from '$lib/paraglide/messages';
 	import { localePath, toLocale } from '$lib/i18n';
 	import { orderStatusLabel } from '$lib/shop/order-status';
 	import { formatSatang, type Satang } from '$plugins/shop/money';
+	import { formatDateTime } from '$lib/i18n/format';
+	import { countryName } from '$lib/shop/countries';
+	import { payErrorMessage } from '$lib/shop/pay-errors';
+	import {
+		formatPromptpayId,
+		promptpayIdDigits,
+		qrToPngBlob,
+		transferAmount,
+	} from '$lib/shop/promptpay-display';
+	import { catalogItemId, purchaseEventId, satangToMajor, trackPixel } from '$lib/marketing/pixels';
 	import type { PageData, ActionData } from './$types';
+	import SlipUpload from './SlipUpload.svelte';
 
 	let { data, form }: { data: PageData; form: ActionData } = $props();
 	const order = $derived(data.order);
@@ -54,6 +70,79 @@
 	let pollTimedOut = $state(false);
 	let retrying = $state(false);
 	let retryError = $state<string | null>(null);
+	// Money in the page locale, the same "฿759.00" as cart and checkout
+	// (v5.1 SF-04: lines used to read "THB 759.00").
+	const money = (satang: number) => formatSatang(satang as Satang, locale);
+
+	// ── Direct PromptPay on the same phone (v5.1 SF-13) ─────────────
+	// A phone cannot scan its own screen: offer the ID and amount to copy
+	// and the QR as an image to open in a bank app.
+	let copied = $state<'id' | 'amount' | null>(null);
+	let copyTimer: ReturnType<typeof setTimeout> | null = null;
+	async function copyText(kind: 'id' | 'amount', text: string) {
+		try {
+			await navigator.clipboard.writeText(text);
+			copied = kind;
+			if (copyTimer) clearTimeout(copyTimer);
+			copyTimer = setTimeout(() => (copied = null), 2000);
+		} catch {
+			/* clipboard blocked: the text stays visible to type in */
+		}
+	}
+	let savingQr = $state(false);
+	async function saveQr(image: string) {
+		savingQr = true;
+		const name = `promptpay-${order.orderNumber}.png`;
+		try {
+			const blob = await qrToPngBlob(image);
+			const file = new File([blob], name, { type: 'image/png' });
+			// Phones: the share sheet offers "Save image", which lands in the
+			// photo library a bank app reads QR codes from.
+			if (navigator.canShare?.({ files: [file] })) {
+				await navigator.share({ files: [file] });
+				return;
+			}
+			const url = URL.createObjectURL(blob);
+			const a = document.createElement('a');
+			a.href = url;
+			a.download = name;
+			a.click();
+			setTimeout(() => URL.revokeObjectURL(url), 1000);
+		} catch {
+			/* share cancelled or canvas unavailable: nothing to undo */
+		} finally {
+			savingQr = false;
+		}
+	}
+
+	// Consent-gated purchase pixel, once per order per browser. The event
+	// id is shared with the server-side conversion, so ad platforms that
+	// receive both count the purchase once.
+	$effect(() => {
+		if (!order.paidAt || order.status === 'pending' || order.status === 'cancelled') return;
+		const key = `kp_px_purchase_${order.orderNumber}`;
+		try {
+			if (localStorage.getItem(key)) return;
+			localStorage.setItem(key, '1');
+		} catch {
+			/* storage blocked: platform-side dedup still applies */
+		}
+		trackPixel(
+			'purchase',
+			{
+				currency: 'THB',
+				value: satangToMajor(order.totalSatang),
+				transactionId: order.orderNumber,
+				items: order.items.map((i) => ({
+					id: catalogItemId({ sku: i.skuSnapshot, id: i.variantId ?? i.id }),
+					name: i.titleSnapshot,
+					price: satangToMajor(i.priceSnapshotSatang),
+					quantity: i.quantity,
+				})),
+			},
+			purchaseEventId(order.orderNumber),
+		);
+	});
 
 	onMount(() => {
 		// Poll ONLY on the ?payment=returned arrival — a plain pending
@@ -125,13 +214,14 @@
 			const body = (await res.json()) as {
 				ok: boolean;
 				paymentUrl?: string;
-				message?: string;
+				code?: string;
 			};
 			if (body.ok && body.paymentUrl) {
 				window.location.href = body.paymentUrl;
 				return;
 			}
-			retryError = body.message ?? m.shop_err_payment_provider();
+			// Localized by code; the server message is for logs (SF-01).
+			retryError = payErrorMessage(body.code);
 		} catch {
 			retryError = m.shop_err_network();
 		}
@@ -176,16 +266,139 @@
 					<div class="font-medium">{statusLabel}</div>
 					{#if order.paidAt}
 						<div class="text-xs text-muted-foreground">
-							{m.shop_paid_at({ datetime: new Date(order.paidAt).toLocaleString() })}
+							{m.shop_paid_at({ datetime: formatDateTime(order.paidAt, locale) })}
 						</div>
 					{:else}
 						<div class="text-xs text-muted-foreground">
-							{m.shop_placed_at({ datetime: new Date(order.createdAt).toLocaleString() })}
+							{m.shop_placed_at({ datetime: formatDateTime(order.createdAt, locale) })}
 						</div>
 					{/if}
 				</div>
 			</div>
-			{#if order.status === 'pending'}
+			{#if order.status === 'pending' && data.isDirectTransfer}
+				<!-- Direct PromptPay (PR 4): the shop's own QR. No gateway
+				     confirms it; staff record the transfer, so there is no
+				     retry button and nothing to poll. Bank-app QR wording
+				     (never "scan with your camera"). -->
+				<div class="mt-3 space-y-3 border-t border-border pt-3">
+					{#if data.directTransfer}
+						<div class="flex flex-col items-center gap-2 text-center">
+							<p class="flex items-center gap-2 text-sm font-medium">
+								<Landmark class="h-4 w-4" aria-hidden="true" />
+								{m.shop_ppd_scan_title()}
+							</p>
+							<img
+								src={data.directTransfer.image}
+								alt={m.shop_ppd_alt()}
+								width="224"
+								height="224"
+								class="h-56 w-56 rounded-md border border-border bg-white p-2"
+							/>
+							<p class="text-sm">
+								{m.shop_ppd_pay_to({ name: data.directTransfer.accountName })}
+							</p>
+							<p class="text-base font-semibold tabular-nums">
+								{m.shop_ppd_amount({
+									amount: money(data.directTransfer.amountSatang),
+								})}
+							</p>
+							<Button
+								variant="outline"
+								class="h-11 w-full sm:w-auto"
+								onclick={() => data.directTransfer && saveQr(data.directTransfer.image)}
+								disabled={savingQr}
+								data-testid="ppd-save-qr"
+							>
+								<Download class="h-4 w-4" aria-hidden="true" />
+								{m.shop_ppd_save_qr()}
+							</Button>
+						</div>
+						<!-- Same-phone payment: copy the ID and the amount into a
+						     bank app's PromptPay transfer. -->
+						<dl class="divide-y divide-border rounded-md border border-border bg-background text-sm">
+							{#if data.directTransfer.promptpayId}
+								<div class="flex items-center justify-between gap-3 px-3 py-1">
+									<div class="min-w-0">
+										<dt class="text-xs text-muted-foreground">{m.shop_ppd_id_label()}</dt>
+										<dd class="font-medium tabular-nums">{formatPromptpayId(data.directTransfer.promptpayId)}</dd>
+									</div>
+									<Button
+										variant="ghost"
+										class="h-11 shrink-0"
+										onclick={() =>
+											data.directTransfer &&
+											copyText('id', promptpayIdDigits(data.directTransfer.promptpayId))}
+										data-testid="ppd-copy-id"
+									>
+										{#if copied === 'id'}
+											<Check class="h-4 w-4" aria-hidden="true" />
+											{m.shop_copied()}
+										{:else}
+											<Copy class="h-4 w-4" aria-hidden="true" />
+											{m.shop_copy()}
+										{/if}
+									</Button>
+								</div>
+							{/if}
+							<div class="flex items-center justify-between gap-3 px-3 py-1">
+								<div class="min-w-0">
+									<dt class="text-xs text-muted-foreground">{m.shop_ppd_amount_label()}</dt>
+									<dd class="font-medium tabular-nums">{money(data.directTransfer.amountSatang)}</dd>
+								</div>
+								<Button
+									variant="ghost"
+									class="h-11 shrink-0"
+									onclick={() =>
+										data.directTransfer &&
+										copyText('amount', transferAmount(data.directTransfer.amountSatang))}
+									data-testid="ppd-copy-amount"
+								>
+									{#if copied === 'amount'}
+										<Check class="h-4 w-4" aria-hidden="true" />
+										{m.shop_copied()}
+									{:else}
+										<Copy class="h-4 w-4" aria-hidden="true" />
+										{m.shop_copy()}
+									{/if}
+								</Button>
+							</div>
+						</dl>
+					{/if}
+					{#if data.slip && (data.slip.canUpload || data.slip.latest)}
+						<!-- PR 6: the customer sends their transfer slip here. -->
+						<SlipUpload
+							canUpload={data.slip.canUpload}
+							latest={data.slip.latest}
+							payBy={data.slip.payBy}
+							accessEmail={data.accessEmail}
+							sent={form && 'slipSent' in form ? form.slipSent : null}
+							error={form && 'slipError' in form ? form.slipError : null}
+						/>
+					{:else}
+						<div class="rounded-md bg-background px-4 py-3" role="status">
+							<p class="text-sm font-medium">{m.shop_ppd_pending()}</p>
+							<p class="text-xs text-muted-foreground">{m.shop_ppd_pending_note()}</p>
+						</div>
+					{/if}
+				</div>
+			{:else if order.status === 'pending' && data.isCod}
+				<!-- PR 7: cash on delivery. Nothing to pay online and no retry:
+				     the courier collects; staff or the back office record it. -->
+				<div class="mt-3 border-t border-border pt-3">
+					<div class="flex gap-3 rounded-md bg-background px-4 py-3" role="status">
+						<Banknote class="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
+						<div>
+							<p class="text-sm font-medium">{m.shop_cod_customer_title()}</p>
+							<p class="text-sm">
+								{m.shop_cod_customer_amount({
+									amount: money(order.totalSatang),
+								})}
+							</p>
+							<p class="text-xs text-muted-foreground">{m.shop_cod_customer_note()}</p>
+						</div>
+					</div>
+				</div>
+			{:else if order.status === 'pending'}
 				<!-- Pending without an active confirmation poll: offer recovery. -->
 				<div class="mt-3 space-y-2 border-t border-border pt-3">
 					{#if pollTimedOut}
@@ -260,10 +473,10 @@
 									href={localePath(locale, `/products/${item.productSlug}`)}
 									class="hover:underline"
 								>
-									{item.titleSnapshot}
+									{item.displayTitle}
 								</a>
 							{:else}
-								{item.titleSnapshot}
+								{item.displayTitle}
 							{/if}
 						</div>
 						{#if item.skuSnapshot}
@@ -274,12 +487,12 @@
 						<div class="text-xs text-muted-foreground">
 							{m.shop_qty_x_price({
 								count: item.quantity,
-								price: formatSatang(item.priceSnapshotSatang as Satang),
+								price: money(item.priceSnapshotSatang),
 							})}
 						</div>
 					</div>
 					<div class="text-right tabular-nums">
-						{formatSatang(item.lineSubtotalSatang as Satang)}
+						{money(item.lineSubtotalSatang)}
 					</div>
 				</li>
 			{/each}
@@ -289,29 +502,36 @@
 	<section class="mb-6 space-y-1 rounded-lg border border-border p-4 text-sm">
 		<div class="flex justify-between text-muted-foreground">
 			<span>{m.shop_subtotal()}</span>
-			<span class="tabular-nums">{formatSatang(order.subtotalSatang as Satang)}</span>
+			<span class="tabular-nums">{money(order.subtotalSatang)}</span>
 		</div>
 		{#if order.shippingSatang > 0}
 			<div class="flex justify-between text-muted-foreground">
 				<span>{m.shop_shipping()}</span>
-				<span class="tabular-nums">{formatSatang(order.shippingSatang as Satang)}</span>
+				<span class="tabular-nums">{money(order.shippingSatang)}</span>
 			</div>
+			{#if (order.codFeeSatang ?? 0) > 0}
+				<!-- 0061: shipping above includes the COD fee. -->
+				<div class="flex justify-between pl-3 text-xs text-muted-foreground">
+					<span>{m.shop_cod_fee_included()}</span>
+					<span class="tabular-nums">{money(order.codFeeSatang)}</span>
+				</div>
+			{/if}
 		{/if}
 		{#if order.taxSatang > 0}
 			<div class="flex justify-between text-muted-foreground">
 				<span>{m.shop_tax()}</span>
-				<span class="tabular-nums">{formatSatang(order.taxSatang as Satang)}</span>
+				<span class="tabular-nums">{money(order.taxSatang)}</span>
 			</div>
 		{/if}
 		{#if order.discountSatang > 0}
 			<div class="flex justify-between text-muted-foreground">
 				<span>{m.shop_discount()}</span>
-				<span class="tabular-nums">-{formatSatang(order.discountSatang as Satang)}</span>
+				<span class="tabular-nums">-{money(order.discountSatang)}</span>
 			</div>
 		{/if}
 		<div class="flex justify-between border-t border-border pt-2 font-semibold">
 			<span>{m.shop_total()}</span>
-			<span class="tabular-nums">{formatSatang(order.totalSatang as Satang)}</span>
+			<span class="tabular-nums">{money(order.totalSatang)}</span>
 		</div>
 	</section>
 
@@ -384,7 +604,7 @@
 					{data.shippingAddress.region ?? ''}
 					{data.shippingAddress.postalCode}
 				</div>
-				<div>{data.shippingAddress.countryCode}</div>
+				<div>{countryName(data.shippingAddress.countryCode, locale)}</div>
 			</div>
 		</section>
 	{/if}
