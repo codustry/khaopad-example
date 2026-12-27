@@ -2,6 +2,7 @@
 	import * as m from '$lib/paraglide/messages';
 	import { formatDate } from '$lib/utils';
 	import { localePath, toLocale } from '$lib/i18n';
+	import PageNav from '$lib/components/PageNav.svelte';
 	let { data } = $props();
 	const locale = $derived.by(() => toLocale(data.locale));
 
@@ -37,7 +38,12 @@
 
 	<!-- Search form. Plain GET so the URL is shareable and search engines
 	     can't accidentally index a "no results" state through a POST. -->
-	<form method="GET" class="mb-6 flex flex-wrap gap-2" role="search">
+	<form
+		method="GET"
+		class="mb-6 flex flex-wrap gap-2"
+		role="search"
+		aria-label={m.search_landmark_blog()}
+	>
 		<input
 			type="search"
 			name="q"
@@ -103,7 +109,7 @@
 								class="font-display text-3xl font-bold leading-none text-muted-foreground/40 transition-colors group-hover:text-primary sm:text-4xl"
 								style="font-variant-numeric: tabular-nums;"
 							>
-								{String(i + 1).padStart(2, '0')}
+								{String((data.page - 1) * data.articles.limit + i + 1).padStart(2, '0')}
 							</span>
 							<div class="min-w-0">
 								<h2
@@ -133,5 +139,6 @@
 				{/if}
 			{/each}
 		</ol>
+		<PageNav page={data.page} totalPages={data.totalPages} class="mt-10" />
 	{/if}
 </section>
