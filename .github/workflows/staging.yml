@@ -143,6 +143,20 @@ jobs:
           pnpm exec wrangler d1 execute "$STAGING_DB" --remote --env staging --yes \
             --command "UPDATE users SET role = 'author' WHERE id = 'seed_user_admin' AND id NOT IN (SELECT user_id FROM accounts);"
 
+      # Content types demo (registry collections and entries), so the
+      # Content types screens have something to show. Runs while staging
+      # has no collections; staging database only, by name.
+      - name: Seed content types demo (no collections yet)
+        env:
+          D1_DB_NAME: ${{ env.STAGING_DB }}
+          CLOUDFLARE_ENV: staging
+        run: |
+          set -euo pipefail
+          n=$(pnpm exec wrangler d1 execute "$STAGING_DB" --remote --env staging --json \
+                --command "SELECT COUNT(*) AS n FROM collections;" | jq -r '.[0].results[0].n')
+          echo "collections=$n"
+          if [[ "$n" == "0" ]]; then pnpm exec tsx scripts/seed-registry-demo.ts --remote; fi
+
       - name: Deploy Worker (staging)
         run: pnpm exec wrangler deploy --env staging
 
