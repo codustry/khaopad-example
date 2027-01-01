@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import { Button } from '$lib/components/admin/kit';
 	import { enhance } from '$app/forms';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
@@ -8,7 +9,6 @@
 	import { getLocale } from '$lib/paraglide/runtime';
 	import { localizedTitle } from '$lib/i18n/localized-title';
 	import { formatDate, formatDateTime } from '$lib/i18n/format';
-	import { Button } from '$lib/components/ui';
 	import {
 		Page,
 		IndexTable,
@@ -101,8 +101,8 @@
 	const columns: Column<ArticleRecord>[] = [
 		{ key: 'title', header: m.col_title(), sortable: true, cell: titleCell },
 		{ key: 'status', header: m.col_status(), sortable: true, cell: statusCell },
-		{ key: 'languages', header: m.col_languages(), cell: languagesCell },
-		{ key: 'updated', header: m.col_updated(), sortable: true, cell: updatedCell },
+		{ key: 'languages', header: m.col_languages(), cell: languagesCell, priority: 3 },
+		{ key: 'updated', header: m.col_updated(), sortable: true, cell: updatedCell, priority: 2 },
 		{
 			key: 'actions',
 			header: m.col_actions(),

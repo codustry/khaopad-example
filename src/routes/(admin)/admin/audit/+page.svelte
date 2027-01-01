@@ -1,17 +1,19 @@
 <script lang="ts">
+	import { resolve } from '$app/paths';
+	import { formatDateTime } from '$lib/i18n/format';
+	import { getLocale } from '$lib/paraglide/runtime';
+	import LoadState from '$lib/components/admin/LoadState.svelte';
 	import * as m from '$lib/paraglide/messages';
+	import { Button } from '$lib/components/admin/kit';
 	import { adminBrand } from '$lib/components/admin/admin-title';
-	import { Avatar, Badge, Button, Card } from '$lib/components/ui';
+	import { Avatar, Badge, Card } from '$lib/components/ui';
 	import { Page } from '$lib/components/admin';
 	import type { PageData } from './$types';
 
 	let { data }: { data: PageData } = $props();
 
-	function formatTimestamp(iso: string): string {
-		const d = new Date(iso);
-		if (Number.isNaN(d.getTime())) return iso;
-		return d.toLocaleString();
-	}
+	// The shared admin formatter: Gregorian year, admin time zone.
+	const formatTimestamp = (iso: string): string => formatDateTime(iso, getLocale());
 
 	function actionVariant(action: string) {
 		if (action.endsWith('.delete') || action.endsWith('.revoke')) return 'destructive';
@@ -24,12 +26,10 @@
 	<title>{m.cms_audit_log()} — {adminBrand()}</title>
 </svelte:head>
 
-<Page width="wide" title={m.cms_audit_log()} description={m.cms_audit_help()}>
+<Page width="wide" title={m.cms_audit_log()} description={m.cms_audit_help()} backHref={resolve('/(admin)/admin/settings')} backLabel={m.cms_settings()}>
 
 	{#if data.items.length === 0}
-		<Card>
-			<div class="p-6 text-sm text-muted-foreground">{m.cms_audit_empty()}</div>
-		</Card>
+		<LoadState count={0} emptyTitle={m.cms_audit_empty()} emptyDescription={m.cms_audit_empty_body()} />
 	{:else}
 		<Card class="overflow-hidden p-0">
 			<ul class="divide-y divide-border">

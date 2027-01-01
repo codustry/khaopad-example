@@ -1,28 +1,15 @@
 <script lang="ts">
+	import LoadState from '$lib/components/admin/LoadState.svelte';
 	import { enhance } from '$app/forms';
 	import { resolve } from '$app/paths';
 	import { Plus } from '@lucide/svelte';
-	import { Button } from '$lib/components/ui';
-	import {
-		Badge,
-		Banner,
-		Card,
-		CheckboxRow,
-		DataTable,
-		FormField,
-		List,
-		Page,
-		Section,
-		Select,
-		Stack,
-		Textarea,
-		TextInput,
-		type Column
-	} from '$lib/components/admin/kit';
+	import { ActionMenu, Badge, Banner, Card, CheckboxRow, DataTable, FormField, List, Page, Section, Select, Stack, Textarea, TextInput, type Column, Button } from '$lib/components/admin/kit';
 	import { getLocale } from '$lib/paraglide/runtime';
 	import { discountValueText } from '$lib/shop/discount-value';
 	import * as m from '$lib/paraglide/messages';
 	import { adminBrand } from '$lib/components/admin/admin-title';
+	import { formatAdminDate } from '$lib/i18n/format';
+	import { DISCOUNT_COLUMN_PRIORITY as P, hasEnded } from './list-columns';
 	import type { PageData, ActionData } from './$types';
 
 	let { data, form }: { data: PageData; form: ActionData } = $props();
@@ -94,13 +81,32 @@
 			: null
 	);
 
+	const CLASS_LABELS: Record<string, () => string> = {
+		product: m.shop_discount_combines_product,
+		order: m.shop_discount_combines_order,
+		shipping: m.shop_discount_combines_shipping
+	};
+	/** #366: "Product, Shipping" or "Doesn't combine". */
+	const combinesText = (c: Code) =>
+		c.combinesWith.length === 0
+			? m.shop_discount_combines_none()
+			: c.combinesWith.map((k) => CLASS_LABELS[k]()).join(', ');
+	/** #366: the end of the window; past ends say so. */
+	const endsText = (c: Code) => {
+		if (!c.endsAt) return m.shop_discount_no_end();
+		const date = formatAdminDate(c.endsAt, locale, { withTime: true });
+		return hasEnded(c.endsAt) ? m.shop_discount_ended({ date }) : date;
+	};
+
 	const columns: Column<Code>[] = [
-		{ key: 'code', header: m.shop_admin_col_code(), cell: codeCell },
-		{ key: 'kind', header: m.shop_admin_col_type(), cell: kindCell },
-		{ key: 'value', header: m.shop_admin_col_value(), align: 'right', numeric: true, cell: valueCell },
-		{ key: 'used', header: m.shop_admin_col_used(), align: 'right', numeric: true, cell: usedCell },
-		{ key: 'status', header: m.cms_filter_status(), cell: statusCell },
-		{ key: 'actions', header: '', align: 'right', cell: actionsCell }
+		{ key: 'code', header: m.shop_admin_col_code(), cell: codeCell, priority: P.code },
+		{ key: 'kind', header: m.shop_admin_col_type(), cell: kindCell, priority: P.kind },
+		{ key: 'value', header: m.shop_admin_col_value(), align: 'right', numeric: true, cell: valueCell, priority: P.value },
+		{ key: 'used', header: m.shop_admin_col_used(), align: 'right', numeric: true, cell: usedCell, priority: P.used },
+		{ key: 'ends', header: m.shop_admin_col_ends(), cell: endsCell, priority: P.ends },
+		{ key: 'combines', header: m.shop_admin_col_combines(), cell: combinesCell, priority: P.combines },
+		{ key: 'status', header: m.cms_filter_status(), cell: statusCell, priority: P.status },
+		{ key: 'actions', header: m.col_actions(), align: 'right', cell: actionsCell, priority: P.actions }
 	];
 </script>
 
@@ -131,7 +137,15 @@
 {/snippet}
 
 {#snippet usedCell(c: Code)}
-	{usedText(c)}
+	<span class="whitespace-nowrap">{usedText(c)}</span>
+{/snippet}
+
+{#snippet endsCell(c: Code)}
+	<span class="whitespace-nowrap {hasEnded(c.endsAt) ? 'text-destructive' : 'ink-subdued'}">{endsText(c)}</span>
+{/snippet}
+
+{#snippet combinesCell(c: Code)}
+	<span class="whitespace-nowrap ink-subdued">{combinesText(c)}</span>
 {/snippet}
 
 {#snippet statusCell(c: Code)}
@@ -142,22 +156,37 @@
 	{/if}
 {/snippet}
 
-{#snippet toggleForm(c: Code)}
-	<form method="POST" action="?/toggle" use:enhance>
-		<input type="hidden" name="id" value={c.id} />
-		<Button type="submit" variant="outline" size="sm">
-			{c.active ? m.shop_admin_disable() : m.shop_admin_enable()}
-		</Button>
-	</form>
+{#snippet actionsCell(c: Code)}
+	{@render rowMenu(c, 'discount-toggle')}
 {/snippet}
 
-{#snippet actionsCell(c: Code)}
-	<div class="flex items-center justify-end gap-2">
-		{#if c.engineVersion !== 2}
-			{@render toggleForm(c)}
-		{/if}
-		<Button href={detailHref(c)} variant="ghost" size="sm">{m.promo_manage()}</Button>
-	</div>
+{#snippet rowMenu(c: Code, formPrefix: string)}
+	<!-- 5.2: one ⋯ row menu instead of a row of buttons, so the table fits.
+	     The v1 enable / disable form stays here, submitted by the menu item.
+	     `formPrefix` keeps the form id unique: the phone list and the
+	     desktop table are both in the DOM. -->
+	{#if c.engineVersion !== 2}
+		<form id="{formPrefix}-{c.id}" method="POST" action="?/toggle" use:enhance class="hidden">
+			<input type="hidden" name="id" value={c.id} />
+		</form>
+	{/if}
+	<ActionMenu
+		items={[
+			{ label: m.promo_manage(), href: detailHref(c) },
+			...(c.engineVersion !== 2
+				? [
+						{
+							label: c.active ? m.shop_admin_disable() : m.shop_admin_enable(),
+							form: `${formPrefix}-${c.id}`
+						}
+					]
+				: [])
+		]}
+		label={m.admin_row_actions({ name: nameOf(c) })}
+		iconOnly
+		variant="ghost"
+		size="sm"
+	/>
 {/snippet}
 
 {#snippet targetFields(prefix: string, scope: 'all' | 'variants' | 'collections', setScope: (v: 'all' | 'variants' | 'collections') => void, label: string)}
@@ -513,16 +542,14 @@
 
 		<Card title={m.shop_admin_existing_codes({ count: String(data.codes.length) })} flush>
 			{#if data.codes.length === 0}
-				<p class="type-body ink-subdued px-[var(--admin-space-card)] pb-[var(--admin-space-card)]">
-					{m.shop_admin_no_codes()}
-				</p>
+				<LoadState count={0} inset emptyTitle={m.shop_admin_no_codes()} />
 			{:else}
 				<div class="hidden md:block">
 					<DataTable {columns} rows={data.codes} getKey={(c) => c.id} bare />
 				</div>
-				<!-- Phones: one stacked row per discount, value and status on
-				     the first line and the on/off action under it, all inside
-				     the screen instead of past the edge of a wide table. -->
+				<!-- Phones: one stacked row per discount, value and status at
+				     the end and the row's ⋯ menu beside them, all inside the
+				     screen instead of past the edge of a wide table. -->
 				<div class="md:hidden">
 					<List label={m.shop_admin_discounts()}>
 						{#each data.codes as c (c.id)}
@@ -534,19 +561,25 @@
 									>
 										<span class="type-label break-words {c.engineVersion !== 2 && c.method === 'code' ? 'font-mono' : ''}">{nameOf(c)}</span>
 										<span class="type-help ink-subdued">
-											{typeLabel(c)} · {methodLabel(c)} · {m.shop_admin_col_used()} {usedText(c)}
+											{typeLabel(c)} · {methodLabel(c)} ·
+											<span class="whitespace-nowrap">{m.shop_admin_col_used()} {usedText(c)}</span>
+										</span>
+										<span class="type-help {hasEnded(c.endsAt) ? 'text-destructive' : 'ink-subdued'}">
+											<!-- "Ended …" and "No end date" name themselves; only a future end gets the label. -->
+											{c.endsAt && !hasEnded(c.endsAt) ? `${m.shop_admin_col_ends()} ${endsText(c)}` : endsText(c)}{#if c.combinesWith.length > 0}
+												· {m.shop_admin_col_combines()} {combinesText(c)}{/if}
 										</span>
 									</a>
 									<div class="flex shrink-0 flex-col items-end gap-1 pt-2.5">
 										<span class="type-label tabular-nums">{valueText(c)}</span>
 										{@render statusCell(c)}
 									</div>
-								</div>
-								{#if c.engineVersion !== 2}
-									<div class="mt-1 flex justify-end gap-2">
-										{@render toggleForm(c)}
+									<!-- Same ⋯ menu as the desktop table, so every row is the
+									     same height (the old outline Disable button doubled it). -->
+									<div class="shrink-0">
+										{@render rowMenu(c, 'discount-toggle-m')}
 									</div>
-								{/if}
+								</div>
 							</li>
 						{/each}
 					</List>

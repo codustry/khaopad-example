@@ -1,10 +1,12 @@
 <script lang="ts">
+	import LoadState from '$lib/components/admin/LoadState.svelte';
 	import { resolve } from '$app/paths';
+	import { Button } from '$lib/components/admin/kit';
 	import { enhance } from '$app/forms';
 	import * as m from '$lib/paraglide/messages';
 	import { adminBrand } from '$lib/components/admin/admin-title';
-	import { Badge, Button } from '$lib/components/ui';
-	import { confirmSubmit, Page, StatusBadge, type StatusTone } from '$lib/components/admin';
+	import { Badge } from '$lib/components/ui';
+	import { confirmSubmit, Page, StatusBadge } from '$lib/components/admin';
 	import { maskEmail } from '$lib/comments/mask';
 	import type { CommentRecord, CommentStatus } from '$lib/server/content/types';
 
@@ -20,6 +22,7 @@
 			hasPrev: boolean;
 			hasNext: boolean;
 			pendingCount: number;
+			counts: Record<CommentStatus, number>;
 		};
 		form: { ok?: boolean; error?: string } | null;
 	} = $props();
@@ -44,14 +47,6 @@
 		archived: m.cms_comments_status_archived,
 	};
 
-	// `approved` is not in StatusBadge's default map, and `spam` must read as
-	// a hazard rather than a neutral state, so both are pinned here.
-	function toneFor(status: CommentStatus): StatusTone {
-		if (status === 'approved') return 'success';
-		if (status === 'spam') return 'danger';
-		if (status === 'pending') return 'warning';
-		return 'neutral';
-	}
 </script>
 
 <svelte:head>
@@ -80,31 +75,46 @@
 			</div>
 		{/if}
 
-		<!-- Status tabs -->
-		<div class="flex gap-2 border-b border-border">
+		<!-- Status tabs: the same one-line, sideways-scrolling tabs with
+		     counts as the IndexTable views on Articles. -->
+		<nav
+			aria-label={m.admin_index_views()}
+			class="flex min-w-0 gap-1 overflow-x-auto border-b border-border"
+		>
 			{#each tabs as t (t.key)}
+				{@const current = data.status === t.key}
 				<a
 					href={resolve(`/(admin)/admin/comments?status=${t.key}`)}
-					class="-mb-px border-b-2 px-4 py-2 text-sm {data.status === t.key
-						? 'border-primary font-medium text-foreground'
+					aria-current={current ? 'page' : undefined}
+					class="type-body type-medium -mb-px inline-flex min-h-11 shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-10 {current
+						? 'border-foreground text-foreground'
 						: 'border-transparent text-muted-foreground hover:text-foreground'}"
 				>
 					{t.label}
+					<span
+						class="type-caption rounded-full px-1.5 tabular-nums {current
+							? 'bg-foreground/10'
+							: 'bg-muted'}">{data.counts[t.key]}</span
+					>
 				</a>
 			{/each}
-		</div>
+		</nav>
 
 		{#if data.items.length === 0}
-			<div class="rounded-lg border border-dashed border-border p-8 text-center">
-				<p class="text-sm text-muted-foreground">{m.cms_comments_empty()}</p>
-			</div>
+			<LoadState
+				count={0}
+				emptyTitle={m.cms_comments_empty()}
+				emptyDescription={data.status === 'pending'
+					? m.cms_comments_empty_pending()
+					: m.cms_comments_empty_body()}
+			/>
 		{:else}
 			<div class="space-y-2">
 				{#each data.items as c (c.id)}
 					{@const article = data.articleById[c.articleId]}
 					<div class="rounded-md border border-border">
 						<div class="flex items-center gap-3 rounded-t-md bg-muted/20 px-4 py-2.5">
-							<StatusBadge status={c.status} tone={toneFor(c.status)} />
+							<StatusBadge domain="moderation" status={c.status} />
 							<span class="text-xs tabular-nums text-muted-foreground">
 								{fmt(c.submittedAt)}
 							</span>

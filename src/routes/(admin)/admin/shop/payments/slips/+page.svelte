@@ -1,13 +1,14 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import { Button } from '$lib/components/admin/kit';
 	/**
 	 * Transfer-slip review queue (0060). The server decides everything
 	 * (admin+, approvable states, note rules, one payment per check);
 	 * this page shows the facts and collects the decision.
 	 */
 	import { enhance } from '$app/forms';
-	import { CheckCircle2, ImageOff, Trash2, XCircle } from '@lucide/svelte';
-	import { Button, Input, Label } from '$lib/components/ui';
+	import { CheckCircle2, ImageOff, ReceiptText, Trash2, XCircle } from '@lucide/svelte';
+	import { Input, Label } from '$lib/components/ui';
 	import { Page, StatusBadge, EmptyState } from '$lib/components/admin';
 	import type { StatusTone } from '$lib/components/admin';
 	import { formatSatang, type Satang } from '$plugins/shop/money';
@@ -129,7 +130,17 @@
 			{m.shop_slips_open_heading()} ({data.open.length})
 		</h2>
 		{#if data.open.length === 0}
-			<EmptyState title={m.shop_slips_empty()} />
+			<EmptyState
+				icon={ReceiptText}
+				title={m.shop_slips_empty()}
+				description={m.shop_slips_empty_desc()}
+			>
+				{#snippet action()}
+					<Button variant="outline" href={resolve('/(admin)/admin/shop/payments')}>
+						{m.shop_slips_empty_action()}
+					</Button>
+				{/snippet}
+			</EmptyState>
 		{:else}
 			<ul class="space-y-4">
 				{#each data.open as row (row.id)}

@@ -1,11 +1,11 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import { Button } from '$lib/components/admin/kit';
 	import { enhance } from '$app/forms';
 	import * as m from '$lib/paraglide/messages';
 	import { getLocale } from '$lib/paraglide/runtime';
 	import { localizedTitle } from '$lib/i18n/localized-title';
 	import { adminBrand } from '$lib/components/admin/admin-title';
-	import { Button } from '$lib/components/ui';
 	import {
 		Page,
 		IndexTable,
@@ -74,7 +74,7 @@
 	const columns: Column<PageRecord>[] = [
 		{ key: 'title', header: m.cms_pages_col_title(), cell: titleCell },
 		{ key: 'status', header: m.col_status(), cell: statusCell },
-		{ key: 'template', header: m.cms_pages_col_template(), cell: templateCell },
+		{ key: 'template', header: m.cms_pages_col_template(), cell: templateCell, priority: 2 },
 		{ key: 'actions', header: m.col_actions(), align: 'right', cell: actionsCell, mobile: 'end' }
 	];
 </script>

@@ -132,10 +132,16 @@ jobs:
         run: |
           set -euo pipefail
           pnpm exec tsx scripts/seed.ts --remote --allow-remote
+          pnpm exec tsx scripts/seed-example.ts --remote
           pnpm exec tsx scripts/seed-shop-demo.ts --remote
           pnpm exec tsx scripts/seed-specs-demo.ts --remote
           pnpm exec wrangler d1 execute "$STAGING_DB" --remote --env staging --yes \
             --command "INSERT OR REPLACE INTO site_settings (key, value) VALUES ('enabledPlugins', '[\"shop\"]');"
+          # seed-example.ts adds a password-less placeholder as super_admin,
+          # which would close /admin/signup. Make it an author (as the core
+          # seed does), so the first real sign-up becomes the super admin.
+          pnpm exec wrangler d1 execute "$STAGING_DB" --remote --env staging --yes \
+            --command "UPDATE users SET role = 'author' WHERE id = 'seed_user_admin' AND id NOT IN (SELECT user_id FROM accounts);"
 
       - name: Deploy Worker (staging)
         run: pnpm exec wrangler deploy --env staging

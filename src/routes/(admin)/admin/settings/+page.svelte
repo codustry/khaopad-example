@@ -16,6 +16,15 @@
 		guardUnsavedChanges,
 	} from '$lib/components/admin';
 	import SettingsHub from '$lib/components/admin/SettingsHub.svelte';
+	import SiteTypeCard from '$lib/components/admin/SiteTypeCard.svelte';
+	import LocaleFields from '$lib/components/admin/LocaleFields.svelte';
+	import { getLocale } from '$lib/paraglide/runtime';
+	import {
+		localeDisplayName,
+		orderLocales,
+		parseLocaleList,
+		toLocaleMap
+	} from '$lib/i18n/locale-fields';
 	import type { PageData } from './$types';
 
 	let { data, form }: { data: PageData; form: { ok?: boolean; error?: string } | null } =
@@ -139,12 +148,23 @@
 	let themeFontDisplay = $state(
 		(data.settings.themeFontDisplay as string | undefined) ?? '',
 	);
-	const heroTitle = (data.settings.homepageHeroTitle ?? {}) as Record<string, string>;
-	const heroSubtitle = (data.settings.homepageHeroSubtitle ?? {}) as Record<string, string>;
-	let heroTitleEn = $state(heroTitle.en ?? '');
-	let heroTitleTh = $state(heroTitle.th ?? '');
-	let heroSubtitleEn = $state(heroSubtitle.en ?? '');
-	let heroSubtitleTh = $state(heroSubtitle.th ?? '');
+	// #202 — hero copy is a locale map. One field per supported locale,
+	// derived live from the Supported locales input so a language typed
+	// there gets its fields straight away (the action reads the same list).
+	// svelte-ignore state_referenced_locally
+	let hero = $state<Record<string, Record<string, string>>>({
+		hero_title: toLocaleMap(data.settings.homepageHeroTitle),
+		hero_subtitle: toLocaleMap(data.settings.homepageHeroSubtitle)
+	});
+	const localeList = $derived(parseLocaleList(supportedLocales));
+	const heroLocales = $derived(orderLocales(localeList, defaultLocale));
+	// The default-locale picker offers the supported list, plus the saved
+	// value so a half-edited list never blanks the select.
+	const defaultLocaleOptions = $derived(
+		localeList.includes(defaultLocale) || !defaultLocale
+			? localeList
+			: [defaultLocale, ...localeList]
+	);
 	let saving = $state(false);
 
 	// SaveBar + dirty-guard wiring (#160 C8). The snapshot serialises the
@@ -175,6 +195,10 @@
 	description={m.cms_settings_help()}
 >
 
+	<!-- 5.2: which kind of site this is. Reflects the saved Features card
+	     (shop on = online store); the link jumps to that card below. -->
+	<SiteTypeCard enabledPlugins={data.enabledPlugins} href="#features" class="mb-8" />
+
 	<!-- Users, content model, integrations, audit: the old Administration group. -->
 	<SettingsHub role={data.user?.role ?? ''} enabledPlugins={data.enabledPlugins ?? []} />
 
@@ -190,7 +214,10 @@
 			saving = true;
 			dirty.beginSave();
 			return async ({ update, result }) => {
-				await update();
+				// No reset: the inputs are bound to state, and a native form
+				// reset blanks them (site name, supported locales, and with it
+				// every per-locale field) after the first save.
+				await update({ reset: false });
 				saving = false;
 				if (result.type === 'success' || result.type === 'redirect') {
 					dirty.commit(snapshotForm());
@@ -236,8 +263,9 @@
 				<div class="space-y-1.5">
 					<Label for="default_locale">{m.cms_settings_default_locale()}</Label>
 					<Select id="default_locale" name="default_locale" bind:value={defaultLocale} width="medium">
-						<option value="en">{m.admin_article_content_en()} (en)</option>
-						<option value="th">{m.admin_article_content_th()} (th)</option>
+						{#each defaultLocaleOptions as code (code)}
+							<option value={code}>{localeDisplayName(code, getLocale())} ({code})</option>
+						{/each}
 					</Select>
 					<p class="type-help text-muted-foreground">{m.cms_settings_default_locale_help()}</p>
 				</div>
@@ -319,7 +347,7 @@
 			separate named action would have forced the page's single
 			`default` action to be renamed, breaking every other field.
 		-->
-		<Card title={m.cms_settings_features()}>
+		<Card id="features" class="scroll-mt-20" title={m.cms_settings_features()}>
 				<p class="type-help text-muted-foreground">{m.cms_settings_features_help()}</p>
 				{#if data.optionalPlugins.length === 0}
 					<p class="type-body text-muted-foreground">{m.cms_settings_features_empty()}</p>
@@ -443,7 +471,7 @@
 				<!-- #174 Step 5 — theme tokens. Same idiom as the primary color
 				     above: picker + hex input for colors, plain inputs for the
 				     radius and font. -->
-				<div class="grid gap-4 sm:grid-cols-3">
+				<div class="grid gap-4">
 					<div class="space-y-1.5">
 						<Label for="theme_background_color">{m.cms_settings_theme_background()}</Label>
 						<div class="flex items-center gap-2">
@@ -462,8 +490,12 @@
 								bind:value={themeBackgroundColor}
 								placeholder="#ffffff"
 								class="font-mono"
+								aria-describedby="theme_background_color-help"
 							/>
 						</div>
+						<p id="theme_background_color-help" class="type-help text-muted-foreground">
+							{m.cms_settings_theme_background_help()}
+						</p>
 					</div>
 					<div class="space-y-1.5">
 						<Label for="theme_foreground_color">{m.cms_settings_theme_foreground()}</Label>
@@ -483,8 +515,12 @@
 								bind:value={themeForegroundColor}
 								placeholder="#252525"
 								class="font-mono"
+								aria-describedby="theme_foreground_color-help"
 							/>
 						</div>
+						<p id="theme_foreground_color-help" class="type-help text-muted-foreground">
+							{m.cms_settings_theme_foreground_help()}
+						</p>
 					</div>
 					<div class="space-y-1.5">
 						<Label for="theme_accent_color">{m.cms_settings_theme_accent()}</Label>
@@ -504,15 +540,14 @@
 								bind:value={themeAccentColor}
 								placeholder="#f7f7f7"
 								class="font-mono"
+								aria-describedby="theme_accent_color-help"
 							/>
 						</div>
+						<p id="theme_accent_color-help" class="type-help text-muted-foreground">
+							{m.cms_settings_theme_accent_help()}
+						</p>
 					</div>
 				</div>
-				<p class="type-help text-muted-foreground">
-					{m.cms_settings_theme_background_help()}
-					{m.cms_settings_theme_foreground_help()}
-					{m.cms_settings_theme_accent_help()}
-				</p>
 				<div class="grid gap-4 sm:grid-cols-2">
 					<div class="space-y-1.5">
 						<Label for="theme_radius">{m.cms_settings_theme_radius()}</Label>
@@ -553,27 +588,23 @@
 						{m.admin_settings_logo_media_id_help()}
 					</p>
 				</div>
-				<div class="grid gap-4 sm:grid-cols-2">
-					<div class="space-y-1.5">
-						<Label for="hero_title_en">{m.admin_settings_hero_title_en()}</Label>
-						<Input id="hero_title_en" name="hero_title_en" bind:value={heroTitleEn} />
-					</div>
-					<div class="space-y-1.5">
-						<Label for="hero_title_th">{m.admin_settings_hero_title_th()}</Label>
-						<Input id="hero_title_th" name="hero_title_th" bind:value={heroTitleTh} />
-					</div>
-					<div class="space-y-1.5">
-						<Label for="hero_subtitle_en">{m.admin_settings_hero_subtitle_en()}</Label>
-						<Input id="hero_subtitle_en" name="hero_subtitle_en" bind:value={heroSubtitleEn} />
-					</div>
-					<div class="space-y-1.5">
-						<Label for="hero_subtitle_th">{m.admin_settings_hero_subtitle_th()}</Label>
-						<Input id="hero_subtitle_th" name="hero_subtitle_th" bind:value={heroSubtitleTh} />
-					</div>
-				</div>
 				<p class="type-help text-muted-foreground">
 					{m.admin_settings_hero_help()}
 				</p>
+				<LocaleFields
+					locales={heroLocales}
+					fields={[
+						{ prefix: 'hero_title', label: m.admin_settings_hero_title(), maxlength: 200 },
+						{
+							prefix: 'hero_subtitle',
+							label: m.admin_settings_hero_subtitle(),
+							multiline: true,
+							maxlength: 500
+						}
+					]}
+					bind:values={hero}
+					builtInFallback={(language) => m.admin_settings_hero_builtin_fallback({ language })}
+				/>
 			</Card>
 
 		<SaveBar dirty={dirty.dirty} {saving} saveLabel={m.cms_settings_save()} />
