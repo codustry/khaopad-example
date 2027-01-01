@@ -1,0 +1,163 @@
+name: Staging (provision + deploy)
+
+# Staging for the demo: its own Worker (khaopad-example-staging), D1,
+# R2 bucket and KV namespace, served at
+# https://khaopad-example-staging.codustry.workers.dev. It never reads or
+# writes the live demo's resources. The staging database starts empty and
+# is filled from the repo's own demo seeds, so the first visitor signs up
+# at /admin/signup as the staging super admin.
+#
+# Runs on a push to a khaopad/*-staging branch (an engine update under
+# test) or by hand. Credentials are the org-level CLOUDFLARE_API_TOKEN /
+# CLOUDFLARE_ACCOUNT_ID secrets, only in the deploy job.
+
+on:
+  push:
+    branches: ["khaopad/*-staging"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging
+  cancel-in-progress: false
+
+env:
+  STAGING_DB: khaopad-example-db-staging
+  STAGING_BUCKET: khaopad-example-media-staging
+  STAGING_KV: khaopad-example-staging-cache
+
+jobs:
+  # Build without any Cloudflare credentials; the deploy job ships this
+  # artifact, so no build tool runs next to the token.
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Compile Paraglide messages
+        run: pnpm exec paraglide-js compile --project ./project.inlang --outdir ./src/lib/paraglide
+      - run: pnpm build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: worker-build
+          path: .svelte-kit
+          include-hidden-files: true
+          retention-days: 3
+
+  deploy:
+    runs-on: ubuntu-latest
+    needs: build
+    environment:
+      name: staging
+      url: https://khaopad-example-staging.codustry.workers.dev
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      # No install scripts in a job that holds the token.
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - uses: actions/download-artifact@v4
+        with:
+          name: worker-build
+          path: .svelte-kit
+
+      - name: Provision staging D1, R2 and KV (idempotent)
+        id: provision
+        run: |
+          set -euo pipefail
+          db_id=$(pnpm exec wrangler d1 list --json | jq -r --arg n "$STAGING_DB" '.[] | select(.name == $n) | .uuid')
+          created=false
+          if [[ -z "$db_id" ]]; then
+            pnpm exec wrangler d1 create "$STAGING_DB" > /dev/null
+            db_id=$(pnpm exec wrangler d1 list --json | jq -r --arg n "$STAGING_DB" '.[] | select(.name == $n) | .uuid')
+            created=true
+          fi
+          kv_id=$(pnpm exec wrangler kv namespace list | jq -r --arg n "$STAGING_KV" '.[] | select(.title == $n) | .id')
+          if [[ -z "$kv_id" ]]; then
+            pnpm exec wrangler kv namespace create "$STAGING_KV" > /dev/null
+            kv_id=$(pnpm exec wrangler kv namespace list | jq -r --arg n "$STAGING_KV" '.[] | select(.title == $n) | .id')
+          fi
+          if ! pnpm exec wrangler r2 bucket list | grep -q "$STAGING_BUCKET"; then
+            pnpm exec wrangler r2 bucket create "$STAGING_BUCKET" > /dev/null
+          fi
+          [[ -n "$db_id" && -n "$kv_id" ]] || { echo "::error::Provisioning failed"; exit 1; }
+          # Point the staging env at the real ids (this checkout only).
+          sed -i "s/STAGING_DB_ID/$db_id/; s/STAGING_KV_ID/$kv_id/" wrangler.toml
+          echo "Staging D1 $STAGING_DB = $db_id (new: $created), KV $STAGING_KV = $kv_id"
+
+      - name: Apply D1 migrations (staging)
+        run: pnpm exec wrangler d1 migrations apply "$STAGING_DB" --remote --env staging
+
+      # Demo content from the repo's own seeds, into the staging database
+      # only, while it has no articles (first run, or a first run that
+      # stopped before seeding).
+      - name: Check whether staging needs seeding
+        id: seeded
+        run: |
+          set -euo pipefail
+          n=$(pnpm exec wrangler d1 execute "$STAGING_DB" --remote --env staging --json \
+                --command "SELECT COUNT(*) AS n FROM articles;" | jq -r '.[0].results[0].n')
+          echo "articles=$n"
+          if [[ "$n" == "0" ]]; then echo "empty=true" >> "$GITHUB_OUTPUT"; else echo "empty=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Seed demo content (empty staging database only)
+        if: steps.seeded.outputs.empty == 'true'
+        # The seeds target D1_DB_NAME by name, so they can only reach the
+        # staging database. CLOUDFLARE_ENV makes wrangler read the staging
+        # section of wrangler.toml, never the top-level (live demo) one.
+        env:
+          D1_DB_NAME: ${{ env.STAGING_DB }}
+          CLOUDFLARE_ENV: staging
+        run: |
+          set -euo pipefail
+          pnpm exec tsx scripts/seed.ts --remote --allow-remote
+          pnpm exec tsx scripts/seed-shop-demo.ts --remote
+          pnpm exec tsx scripts/seed-specs-demo.ts --remote
+          pnpm exec wrangler d1 execute "$STAGING_DB" --remote --env staging --yes \
+            --command "INSERT OR REPLACE INTO site_settings (key, value) VALUES ('enabledPlugins', '[\"shop\"]');"
+
+      - name: Deploy Worker (staging)
+        run: pnpm exec wrangler deploy --env staging
+
+      # Secrets are generated here and never printed; set once.
+      - name: Worker secrets (first run only)
+        run: |
+          set -euo pipefail
+          have=$(pnpm exec wrangler secret list --env staging | jq -r '.[].name')
+          for s in BETTER_AUTH_SECRET CRON_SECRET; do
+            if ! grep -qx "$s" <<< "$have"; then
+              openssl rand -base64 32 | pnpm exec wrangler secret put "$s" --env staging > /dev/null
+            fi
+          done
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          code=000
+          for i in $(seq 1 10); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' https://khaopad-example-staging.codustry.workers.dev/api/health || true)
+            [[ "$code" == "200" ]] && { echo "health 200"; exit 0; }
+            sleep 6
+          done
+          echo "::error::/api/health did not return 200 (last: $code)"; exit 1
