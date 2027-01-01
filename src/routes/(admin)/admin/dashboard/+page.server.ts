@@ -1,26 +1,31 @@
-import { redirect, error } from "@sveltejs/kit";
+import { redirect, error, fail } from "@sveltejs/kit";
 import { drizzle } from "drizzle-orm/d1";
-import { alias } from "drizzle-orm/sqlite-core";
-import { startOfDayInZone } from "$lib/i18n/format";
-import { and, desc, eq, gte, sql } from "drizzle-orm";
+import { desc, eq, gte, sql } from "drizzle-orm";
 import * as schema from "$lib/server/content/schema";
 import {
   articleListScope,
+  canManageSettings,
   canManageUsers,
   hasRole,
 } from "$lib/server/auth/permissions";
+import { logAudit } from "$lib/server/audit";
 import { AnalyticsService } from "$lib/server/analytics";
 import { isPluginEnabled } from "$lib/plugins/optional";
 import { getEnabledPlugins } from "$lib/server/plugins/enabled";
-import { shopOrders } from "$plugins/shop/schema-cart";
-import { collectedOrderTotals } from "$plugins/shop/finance-report";
 import {
-  shopInventoryItems,
-  shopInventoryLevels,
-  shopProductLocalizations,
-  shopProductVariants,
-} from "$plugins/shop/schema";
-import type { PageServerLoad } from "./$types";
+  SITE_TYPE_FIELD,
+  isFreshSite,
+  isSiteType,
+  pluginsForSiteType,
+  siteTypeFromPlugins,
+} from "$lib/plugins/site-type";
+import { shopOrders } from "$plugins/shop/schema-cart";
+import { loadStoreHome } from "$lib/server/shop/store-home";
+import { loadShippingConfig } from "$plugins/shop/shipping";
+import { shippingHealth } from "$plugins/shop/shipping-admin";
+import { shopProducts } from "$plugins/shop/schema";
+import { loadLowStock, REORDER_PO_MAX } from "$lib/server/shop/reorder";
+import type { Actions, PageServerLoad } from "./$types";
 
 const ACTIVITY_LIMIT = 8;
 const DRAFTS_LIMIT = 5;
@@ -29,13 +34,9 @@ const TREND_DAYS = 7;
 
 // ── Shop section (#160 C9) ───────────────────────────────────
 const SHOP_RECENT_ORDERS = 5;
-/** available (on_hand - reserved) at or below this is "low stock". */
-const LOW_STOCK_THRESHOLD = 5;
 const LOW_STOCK_LIMIT = 5;
 
 type ShopSection = {
-  today: { orders: number; revenueSatang: number };
-  week: { orders: number; revenueSatang: number };
   recentOrders: Array<{
     id: string;
     orderNumber: string;
@@ -50,7 +51,16 @@ type ShopSection = {
     productTitle: string | null;
     variantTitle: string;
     available: number;
+    /** The reorder point it was compared with (#368 part 6). */
+    point: number;
   }>;
+  /** Every variant at or below its reorder point, not just the rows shown. */
+  lowStockTotal: number;
+  /**
+   * `?lines=variantId:qty,…` for "Create PO for these": the variants the
+   * shop manages itself, with reorder_qty when set. Empty = no button.
+   */
+  lowStockPoLines: string;
 };
 
 /**
@@ -58,35 +68,17 @@ type ShopSection = {
  * route), and only when the shop plugin is in the enabled set — a
  * site that doesn't sell anything gets no empty commerce section.
  *
- * "Today" is the admin's calendar day (Bangkok), as a UTC instant:
- * createdAt ISO strings compare lexically against it. Counts and revenue cover
- * orders that collected money only (net of their refunds) — never
- * pending or cancelled ones.
+ * Sales, work counts, payment health and next actions come from
+ * `loadStoreHome` (Bangkok days, our own tables only). Low stock is
+ * every tracked variant at or below its reorder point, or the store's
+ * low-stock line when it has none (#368 part 6, $lib/server/shop/reorder).
  */
 async function loadShopSection(
   d1: D1Database,
-  now: Date,
   locale: string,
 ): Promise<ShopSection> {
   const db = drizzle(d1);
-  // Low-stock rows show the product title in the admin's language,
-  // falling back to English.
-  const ownTitle = alias(shopProductLocalizations, "own_title");
-  const todayStart = startOfDayInZone(now).toISOString();
-  const weekStart = new Date(
-    now.getTime() - 7 * 24 * 60 * 60 * 1000,
-  ).toISOString();
-  // Revenue is money actually collected — the finance report's rule
-  // (collectedOrderTotals): paid orders only, net of their refunds.
-  // Pending orders are not revenue: anyone can create one from the
-  // storefront without paying.
-  const aggregate = (cutoff: string) => collectedOrderTotals(d1, cutoff);
-
-  const available = sql<number>`${shopInventoryLevels.onHand} - ${shopInventoryLevels.reserved}`;
-
-  const [today, week, recentOrders, lowStock] = await Promise.all([
-    aggregate(todayStart),
-    aggregate(weekStart),
+  const [recentOrders, low] = await Promise.all([
     db
       .select({
         id: shopOrders.id,
@@ -100,64 +92,54 @@ async function loadShopSection(
       .orderBy(desc(shopOrders.createdAt))
       .limit(SHOP_RECENT_ORDERS)
       .all(),
-    db
-      .select({
-        variantId: shopProductVariants.id,
-        productId: shopProductVariants.productId,
-        productTitle: sql<
-          string | null
-        >`coalesce(${ownTitle.title}, ${shopProductLocalizations.title})`,
-        variantTitle: shopProductVariants.titleCached,
-        available,
-      })
-      .from(shopInventoryLevels)
-      .innerJoin(
-        shopInventoryItems,
-        eq(shopInventoryItems.id, shopInventoryLevels.itemId),
-      )
-      .innerJoin(
-        shopProductVariants,
-        eq(shopProductVariants.id, shopInventoryItems.variantId),
-      )
-      .leftJoin(
-        shopProductLocalizations,
-        and(
-          eq(shopProductLocalizations.productId, shopProductVariants.productId),
-          eq(shopProductLocalizations.locale, "en"),
-        ),
-      )
-      .leftJoin(
-        ownTitle,
-        and(
-          eq(ownTitle.productId, shopProductVariants.productId),
-          eq(ownTitle.locale, locale),
-        ),
-      )
-      .where(
-        and(
-          // Untracked items can't run out; archived variants aren't sold.
-          eq(shopInventoryItems.tracked, true),
-          eq(shopProductVariants.status, "active"),
-          sql`${available} <= ${LOW_STOCK_THRESHOLD}`,
-        ),
-      )
-      .orderBy(available)
-      .limit(LOW_STOCK_LIMIT)
-      .all(),
+    loadLowStock(d1, { locale, limit: REORDER_PO_MAX }),
   ]);
 
   return {
-    today: {
-      orders: today?.orders ?? 0,
-      revenueSatang: today?.revenueSatang ?? 0,
-    },
-    week: {
-      orders: week?.orders ?? 0,
-      revenueSatang: week?.revenueSatang ?? 0,
-    },
     recentOrders,
-    lowStock,
+    lowStock: low.rows.slice(0, LOW_STOCK_LIMIT).map((r) => ({
+      variantId: r.variantId,
+      productId: r.productId,
+      productTitle: r.productTitle,
+      variantTitle: r.variantTitle ?? "",
+      available: r.available,
+      point: r.point,
+    })),
+    lowStockTotal: low.total,
+    // Purchasing is read-only while Tonbab owns stock.
+    lowStockPoLines: low.stockOwner
+      ? ""
+      : low.rows
+          .filter((r) => !r.managed)
+          .map((r) => `${r.variantId}:${r.suggestedQty}`)
+          .join(","),
   };
+}
+
+/**
+ * How many products and orders the shop holds, any status (#364). Used
+ * only to decide whether the site is brand new, so it runs for every
+ * role, not just admins. `null` when the shop tables can't be read.
+ */
+async function countShop(
+  d1: D1Database,
+): Promise<{ products: number; orders: number } | null> {
+  const db = drizzle(d1);
+  try {
+    const [p, o] = await Promise.all([
+      db
+        .select({ n: sql<number>`count(*)` })
+        .from(shopProducts)
+        .get(),
+      db
+        .select({ n: sql<number>`count(*)` })
+        .from(shopOrders)
+        .get(),
+    ]);
+    return { products: p?.n ?? 0, orders: o?.n ?? 0 };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -351,21 +333,53 @@ export const load: PageServerLoad = async ({ locals, platform }) => {
   // shop, so the gate never fired and every site got a permanent
   // "THB 0.00" revenue panel. It now reads the operator's opt-in set
   // from site settings, the same one that gates the nav and routes.
-  const shopEnabled = isPluginEnabled(
-    "shop",
-    await getEnabledPlugins(locals.content),
+  const enabledPlugins = await getEnabledPlugins(locals.content);
+  const shopEnabled = isPluginEnabled("shop", enabledPlugins);
+  const siteType = siteTypeFromPlugins(shopEnabled ? ["shop"] : []);
+  const [shopCounts, publishedPages] = await Promise.all([
+    shopEnabled ? countShop(platform.env.DB) : Promise.resolve(null),
+    locals.content
+      .listPages({ status: "published" })
+      .then((rows) => rows.length)
+      .catch(() => 0),
+  ]);
+  const fresh = isFreshSite(
+    {
+      articles: allTotal,
+      pages: publishedPages,
+      products: shopCounts?.products ?? null,
+      orders: shopCounts?.orders ?? null,
+    },
+    siteType,
   );
   const shop =
     shopEnabled && hasRole(locals.user, "admin")
-      ? await loadShopSection(
-          platform.env.DB,
-          now,
-          locals.locale ?? "en",
-        ).catch(() => null)
+      ? await Promise.all([
+          loadShopSection(platform.env.DB, locals.locale ?? "en"),
+          // #363: Store Home. Its parts fail soft one by one.
+          loadStoreHome(platform.env as never, now, {
+            locale: locals.locale ?? "en",
+            canManageSecrets: hasRole(locals.user, "super_admin"),
+          }),
+        ])
+          .then(([section, home]) => ({ ...section, home }))
+          .catch(() => null)
       : null;
+
+  // #172: with no zone/method, checkout charges ฿0 shipping. Said here
+  // too, not only on the Shipping screen, because nobody opens a screen
+  // they do not know they need. A failed read never nags.
+  const shippingUnset = shop
+    ? await loadShippingConfig(platform.env.DB)
+        .then((c) => !shippingHealth(c).configured)
+        .catch(() => false)
+    : false;
 
   return {
     shop,
+    shippingUnset,
+    siteType,
+    fresh,
     stats: {
       total: allTotal,
       published: publishedTotal,
@@ -414,3 +428,41 @@ function safeParse(s: string): Record<string, unknown> | string {
     return s;
   }
 }
+
+export const actions: Actions = {
+  /**
+   * #366: "Change type" on Home saves in place. Same rule as Settings →
+   * Features (only the shop plugin flips; every other optional plugin
+   * keeps its state) and the same audit row, so Home no longer sends the
+   * owner to a Settings page that shows this card again.
+   */
+  siteType: async ({ request, locals, platform }) => {
+    if (!locals.user) throw redirect(302, "/admin/login");
+    if (!canManageSettings(locals.user)) {
+      return fail(403, { siteTypeError: "Forbidden" });
+    }
+    const raw = (await request.formData()).get(SITE_TYPE_FIELD);
+    const siteType = typeof raw === "string" ? raw.trim() : raw;
+    if (!isSiteType(siteType)) {
+      return fail(400, { siteTypeError: "Pick a site type" });
+    }
+    const settings = await locals.content.getSettings();
+    const next = pluginsForSiteType(settings.enabledPlugins, siteType);
+    if (next) {
+      await locals.content.updateSettings({ enabledPlugins: next });
+      if (platform?.env?.DB) {
+        await logAudit(
+          platform.env.DB,
+          locals.user.id,
+          "settings.update",
+          "site",
+          {
+            enabledPlugins: next,
+            siteType,
+          },
+        );
+      }
+    }
+    return { siteTypeSaved: siteType };
+  },
+};

@@ -151,12 +151,14 @@ name = "khaopad-example-staging"
 # ]
 
 [env.staging.vars]
+# Staging for the demo (.github/workflows/staging.yml). Its own Worker, D1,
+# R2 and KV; WORKERS_ENV = "staging" keeps it out of search engines.
 WORKERS_ENV = "staging"
 SUPPORTED_LOCALES = "en,th"
 DEFAULT_LOCALE = "en"
-PUBLIC_SITE_URL = "https://staging.example.com"
-CMS_SITE_URL = "https://staging.example.com"
-BETTER_AUTH_URL = "https://staging.example.com"
+PUBLIC_SITE_URL = "https://khaopad-example-staging.codustry.workers.dev"
+CMS_SITE_URL = "https://khaopad-example-staging.codustry.workers.dev"
+BETTER_AUTH_URL = "https://khaopad-example-staging.codustry.workers.dev"
 
 [[env.staging.d1_databases]]
 binding = "DB"

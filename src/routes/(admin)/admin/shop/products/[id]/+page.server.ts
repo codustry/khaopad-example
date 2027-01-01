@@ -49,10 +49,26 @@ import {
   type VariantFields,
 } from "$lib/server/shop/product-form";
 import { parseBahtToSatang } from "$plugins/shop/money";
+import {
+  LOW_STOCK_THRESHOLD,
+  parseReorderValue,
+  saveReorderSettings,
+  type ReorderUpdate,
+} from "$lib/server/shop/reorder";
 import { isDeletable } from "$plugins/shop/variant-editing";
 import { shopProducts } from "$plugins/shop/schema";
 import type { Actions, PageServerLoad } from "./$types";
 import * as m from "$lib/paraglide/messages";
+import { getLocale } from "$lib/paraglide/runtime";
+import { createAttributeService } from "$lib/server/content/attributes";
+import { readShopSpecFamily } from "$lib/server/content/attributes/service";
+import { loadSpecPanel } from "$lib/server/content/attributes/panel";
+import {
+  removeSpecValueFromForm,
+  setSpecFamilyFromForm,
+  setSpecValueFromForm,
+  type SpecActionResult,
+} from "$lib/server/content/attributes/spec-actions";
 
 const STATUSES = ["draft", "active", "archived"] as const;
 type Status = (typeof STATUSES)[number];
@@ -116,6 +132,28 @@ export const load: PageServerLoad = async ({
     productSyncInfo(env.DB, params.id),
     getActiveConnectorByKind(env.DB, "tonbab").catch(() => null),
   ]);
+  // #194: structured specs for this product, scoped to its family (its
+  // own, else the store default). Best-effort: the editor still opens on
+  // an install whose attribute tables can't be read.
+  const spec = await readShopSpecFamily(env.DB)
+    .then((declared) =>
+      loadSpecPanel(createAttributeService(env), {
+        entityType: "shop_product",
+        entityId: params.id,
+        declaredFamilyKey: declared,
+        locale: getLocale(),
+      }),
+    )
+    .catch(() => null);
+  // #386: how many spec values each variant stores of its own. Only
+  // listed when there is more than one variant; best-effort like `spec`.
+  const variantSpecCounts =
+    spec && product.variants.length > 1
+      ? await createAttributeService(env)
+          .ownValueCounts("shop_variant", variantIds)
+          .then((counts) => Object.fromEntries(counts))
+          .catch(() => null)
+      : null;
   // Products saved before the gallery existed open with their featured
   // image as the only gallery image.
   const galleryOrFeatured =
@@ -130,6 +168,12 @@ export const load: PageServerLoad = async ({
       : null;
   return {
     product,
+    spec,
+    variantSpecCounts,
+    supportedLocales: (env.SUPPORTED_LOCALES ?? "en,th")
+      .split(",")
+      .map((l: string) => l.trim())
+      .filter(Boolean),
     sync: {
       ...sync,
       enabled: productSyncEnabled(tonbab),
@@ -145,6 +189,7 @@ export const load: PageServerLoad = async ({
     },
     bundleCandidates,
     stockOwner: owner?.name ?? null,
+    lowStockLine: LOW_STOCK_THRESHOLD,
     collections,
     collectionIds: memberOf,
     vendors: distinctValues(facets, "vendor"),
@@ -159,6 +204,10 @@ export const load: PageServerLoad = async ({
           {
             costSatang: inv?.costSatang ?? null,
             continueSelling: inv?.continueSellingWhenOutOfStock ?? false,
+            // #368 part 6: admin-only, like the Inventory page.
+            tracked: inv?.tracked ?? false,
+            reorderPoint: inv?.reorderPoint ?? null,
+            reorderQty: inv?.reorderQty ?? null,
             deletable: isDeletable(usage.get(id)),
             orders: usage.get(id)?.orders ?? 0,
           },
@@ -279,7 +328,12 @@ async function applyAdjustment(
     }
   }
   try {
-    const result = await svc.adjustInventory(variantId, Math.trunc(delta));
+    const result = await svc.adjustInventory(variantId, Math.trunc(delta), {
+      reason: delta > 0 ? "adjust_received" : "adjust_correction",
+      refType: "product",
+      refId: productId,
+      actorId: userId,
+    });
     await logAudit(env.DB, userId, "inventory.adjusted", variantId, {
       delta,
       productId,
@@ -356,6 +410,7 @@ export const actions: Actions = {
       VariantFields & { id: string; extras: VariantExtras }
     > = [];
     const adjustments: Array<{ id: string; delta: number }> = [];
+    const reorderUpdates: ReorderUpdate[] = [];
     for (const id of existingVariantIds(fd)) {
       const fields = parseVariantFields(fd, `variant_${id}`);
       if ("error" in fields) return fail(400, fields);
@@ -373,6 +428,30 @@ export const actions: Actions = {
         });
       }
       if (delta !== 0) adjustments.push({ id, delta });
+      // #368 part 6: reorder point and qty. Admin only (the editor role
+      // may save the rest of the product); ignored otherwise.
+      if (
+        fd.has(`variant_${id}_reorder_present`) &&
+        hasRole(locals.user, "admin")
+      ) {
+        const point = parseReorderValue(
+          fd.get(`variant_${id}_reorder_point`) ?? "",
+        );
+        const qty = parseReorderValue(
+          fd.get(`variant_${id}_reorder_qty`) ?? "",
+        );
+        if (!point.ok || !qty.ok) {
+          return fail(400, {
+            error: m.inv_reorder_err_bad(),
+            field: `variant_${id}_${point.ok ? "reorder_qty" : "reorder_point"}`,
+          });
+        }
+        reorderUpdates.push({
+          variantId: id,
+          reorderPoint: point.value ?? null,
+          reorderQty: qty.value ?? null,
+        });
+      }
     }
 
     // ── Bundle components (#165) ──
@@ -559,6 +638,14 @@ export const actions: Actions = {
           inventory.continueSellingWhenOutOfStock = v.extras.continueSelling;
         }
         await svc.updateInventorySettings(v.id, inventory);
+      }
+      // Only changed, tracked, locally managed variants are written (and
+      // audited as inventory.reorder_updated); the rest are left alone.
+      if (reorderUpdates.length) {
+        await saveReorderSettings(
+          { d1: env.DB, actorId: locals.user.id, via: "admin" },
+          reorderUpdates,
+        );
       }
       await setProductCollections(drizzle(env.DB), params.id, collectionIds);
       if (statusChanged && status) {
@@ -868,6 +955,18 @@ export const actions: Actions = {
     return { success: true, message: "Saved" };
   },
 
+  /**
+   * #194: the spec panel's actions, the same three a registry entry has.
+   * Specs are the store's own data (Tonbab does not sync them), so they
+   * stay editable on a synced product.
+   */
+  setSpecValue: (event) =>
+    specAction(event, setSpecValueFromForm, m.shop_spec_value_saved),
+  removeSpecValue: (event) =>
+    specAction(event, removeSpecValueFromForm, m.shop_spec_value_removed),
+  setSpecFamily: (event) =>
+    specAction(event, setSpecFamilyFromForm, m.shop_spec_family_saved),
+
   delete: async ({ locals, platform, params }) => {
     if (!locals.user) throw redirect(302, "/admin/login");
     if (!hasRole(locals.user, "admin"))
@@ -880,3 +979,43 @@ export const actions: Actions = {
     throw redirect(303, "/admin/shop/products");
   },
 };
+
+/** Auth, the product check and the audit row around one spec action. */
+async function specAction(
+  event: {
+    request: Request;
+    locals: App.Locals;
+    platform: App.Platform | undefined;
+    params: { id: string };
+  },
+  run: (
+    service: ReturnType<typeof createAttributeService>,
+    entityType: string,
+    entityId: string,
+    fd: FormData,
+  ) => Promise<SpecActionResult>,
+  success: () => string,
+) {
+  const { locals, platform, params, request } = event;
+  if (!locals.user) throw redirect(302, "/admin/login");
+  if (!hasRole(locals.user, "editor")) {
+    return fail(403, { specError: "Forbidden" });
+  }
+  const env = platform?.env;
+  if (!env) return fail(503, { specError: "Platform not ready" });
+  if (!(await new ShopService(env.DB).getProduct(params.id))) {
+    return fail(404, { specError: "Product not found" });
+  }
+  const result = await run(
+    createAttributeService(env),
+    "shop_product",
+    params.id,
+    await request.formData(),
+  );
+  if (!result.ok) return fail(400, { specError: result.error });
+  await logAudit(env.DB, locals.user.id, "product.updated", params.id, {
+    change: "specs",
+    ...result.audit,
+  });
+  return { specSuccess: success() };
+}

@@ -3,19 +3,10 @@
 	import * as m from '$lib/paraglide/messages';
 	import { adminBrand } from '$lib/components/admin/admin-title';
 	import { getLocale } from '$lib/paraglide/runtime';
-	import { ArrowDown, ArrowUp, Trash2 } from '@lucide/svelte';
-	import { Button } from '$lib/components/ui';
+	import { ArrowDown, ArrowUp, Plus, Trash2 } from '@lucide/svelte';
 	import { confirmAction, confirmSubmit } from '$lib/components/admin';
-	import {
-		Page,
-		Card,
-		Stack,
-		Banner,
-		FormField,
-		TextInput,
-		Select,
-		EmptyState
-	} from '$lib/components/admin/kit';
+	import { Page, Card, Stack, Banner, FormField, TextInput, Select, EmptyState, Button } from '$lib/components/admin/kit';
+	import LocaleFields from '$lib/components/admin/LocaleFields.svelte';
 	import type {
 		NavigationMenuRecord,
 		NavigationItemKind,
@@ -27,6 +18,7 @@
 	}: {
 		data: {
 			menus: NavigationMenuRecord[];
+			locales: string[];
 			targets: {
 				pages: Array<{ id: string; slug: string; title: string }>;
 				articles: Array<{ id: string; slug: string; title: string }>;
@@ -45,8 +37,8 @@
 	let activeMenuId = $state<string | null>(data.menus[0]?.id ?? null);
 
 	// Add-item form state, scoped to the active menu.
-	let addLabelEn = $state('');
-	let addLabelTh = $state('');
+	// #202 — one label per supported locale (`label_<code>`).
+	let addLabels = $state<Record<string, Record<string, string>>>({ label: {} });
 	let addKind = $state<NavigationItemKind>('page');
 	let addTargetId = $state('');
 	let addCustomUrl = $state('');
@@ -107,8 +99,7 @@
 	}
 
 	function resetAdd() {
-		addLabelEn = '';
-		addLabelTh = '';
+		addLabels = { label: {} };
 		addKind = 'page';
 		addTargetId = '';
 		addCustomUrl = '';
@@ -236,12 +227,11 @@
 	width="default"
 	title={m.cms_navigation()}
 	description={m.cms_navigation_help()}
-	secondaryActions={[
-		{
-			label: createMenuOpen ? m.cms_cancel() : m.cms_navigation_new_menu(),
-			onSelect: () => (createMenuOpen = !createMenuOpen)
-		}
-	]}
+	primaryAction={{
+		label: m.cms_navigation_new_menu(),
+		icon: Plus,
+		onSelect: () => (createMenuOpen = true)
+	}}
 	moreActions={activeMenu && activeMenu.key !== 'primary' && activeMenu.key !== 'footer'
 		? [
 				{
@@ -294,8 +284,11 @@
 								{/snippet}
 							</FormField>
 						</div>
-						<div>
+						<div class="flex flex-wrap gap-2">
 							<Button type="submit">{m.cms_navigation_create_menu()}</Button>
+							<Button type="button" variant="outline" onclick={() => (createMenuOpen = false)}>
+								{m.cms_cancel()}
+							</Button>
 						</div>
 					</Stack>
 				</form>
@@ -348,18 +341,12 @@
 				>
 					<input type="hidden" name="menu_id" value={activeMenu.id} />
 					<Stack>
-						<div class="grid gap-[var(--admin-space-stack)] md:grid-cols-2 [&>*]:min-w-0">
-							<FormField label={`${m.cms_navigation_label()} (${m.admin_article_content_th()})`}>
-								{#snippet control(a)}
-									<TextInput id={a.id} name="label_th" bind:value={addLabelTh} />
-								{/snippet}
-							</FormField>
-							<FormField label={`${m.cms_navigation_label()} (${m.admin_article_content_en()})`} required>
-								{#snippet control(a)}
-									<TextInput id={a.id} name="label_en" bind:value={addLabelEn} required />
-								{/snippet}
-							</FormField>
-						</div>
+						<LocaleFields
+							locales={data.locales}
+							fields={[{ prefix: 'label', label: m.cms_navigation_label(), maxlength: 200 }]}
+							requiredLocales={['en']}
+							bind:values={addLabels}
+						/>
 						<div class="grid gap-[var(--admin-space-stack)] md:grid-cols-2 [&>*]:min-w-0">
 							<FormField label={m.cms_navigation_kind()}>
 								{#snippet control(a)}

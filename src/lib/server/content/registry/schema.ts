@@ -98,6 +98,15 @@ export const collections = sqliteTable(
      * not be editable or deletable from the admin UI.
      */
     system: integer("system", { mode: "boolean" }).notNull().default(false),
+    /**
+     * Spec family every entry of this collection carries by default
+     * (#194) — the key of an `attribute_families` row. Null = none, and
+     * the entry editor's spec panel stays unscoped. An entry overrides
+     * it through `entity_families`. A key rather than an FK so the
+     * registry schema stays independent of the attribute layer; an
+     * unknown key resolves to "no family".
+     */
+    attributeFamilyKey: text("attribute_family_key"),
     description: text("description"),
     createdBy: text("created_by"),
     createdAt: text("created_at").notNull(),
@@ -129,6 +138,9 @@ export const FIELD_TYPES = [
   "slug",
   "enum",
   "json",
+  // #386: an ordered list of {key, value} rows — a plain spec table
+  // without the typed-measurement machinery of attribute_values.
+  "keyvalue",
   "media",
   "relation",
   "component",
@@ -247,6 +259,13 @@ export const entries = sqliteTable(
       t.collectionId,
       t.status,
       t.updatedAt,
+    ),
+    // The admin list's "All" tab: newest first, id breaks ties so
+    // OFFSET paging is stable (migration 0079).
+    updatedIdx: index("entries_collection_updated_idx").on(
+      t.collectionId,
+      t.updatedAt,
+      t.id,
     ),
     publishedIdx: index("entries_published_idx").on(
       t.collectionId,

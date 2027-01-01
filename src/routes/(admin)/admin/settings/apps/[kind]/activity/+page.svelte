@@ -1,10 +1,10 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { Button } from '$lib/components/admin/kit';
 	import { resolve } from '$app/paths';
 	import * as m from '$lib/paraglide/messages';
 	import { adminBrand } from '$lib/components/admin/admin-title';
 	import { getLocale } from '$lib/paraglide/runtime';
-	import { Button } from '$lib/components/ui';
 	import { Page, Card, StatusBadge, EmptyState, enhanceWithToast } from '$lib/components/admin';
 	import { CircleCheck } from '@lucide/svelte';
 	import { JOB_STATUS, fmtTime, statusOf } from '../../labels';
@@ -67,7 +67,7 @@
 		{#if data.connected}
 			<Card title={m.admin_apps_inbox_title()} description={m.admin_apps_inbox_help()}>
 				{#if data.inbox.length === 0}
-					<p class="flex items-center gap-2 text-sm text-muted-foreground">
+					<p class="type-body ink-subdued flex items-center gap-2">
 						<CircleCheck class="size-4" aria-hidden="true" />{m.admin_apps_inbox_empty()}
 					</p>
 				{:else}
@@ -111,7 +111,9 @@
 
 			<Card title={m.admin_apps_jobs_title()} flush>
 				{#if data.jobs.length === 0}
-					<p class="px-4 pb-4 text-sm text-muted-foreground">{m.admin_apps_jobs_empty()}</p>
+					<div class="px-4 pb-4">
+						<EmptyState size="sm" title={m.admin_apps_jobs_empty()} description={m.admin_apps_jobs_empty_hint()} />
+					</div>
 				{:else}
 					<div class="overflow-x-auto">
 						<table class="w-full text-sm">
@@ -151,7 +153,11 @@
 			{/snippet}
 			{#if data.log.length === 0}
 				<div class="px-4 pb-4">
-					<EmptyState size="sm" title={m.admin_apps_log_empty()} />
+					{#if data.errorsOnly}
+						<EmptyState size="sm" title={m.admin_apps_log_errors_empty()} />
+					{:else}
+						<EmptyState size="sm" title={m.admin_apps_log_empty()} description={m.admin_apps_log_empty_hint()} />
+					{/if}
 				</div>
 			{:else}
 				<div class="overflow-x-auto">

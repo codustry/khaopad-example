@@ -1,8 +1,9 @@
+import * as m from "$lib/paraglide/messages";
 import { dbErrorMessage } from "$lib/db-error";
 import { error, fail, isRedirect, redirect } from "@sveltejs/kit";
 import { canManageTaxonomy } from "$lib/server/auth/permissions";
 import { logAudit } from "$lib/server/audit";
-import { generateSlugFromTitle, slugify } from "$lib/utils";
+import { generateSlugFromTitle, slugifyPath } from "$lib/utils";
 import type { Actions, PageServerLoad } from "./$types";
 import {
   INVALID_PUBLISHED_AT_ERROR,
@@ -53,7 +54,7 @@ export const actions: Actions = {
 
     if (!titleEn || !bodyEn) {
       return fail(400, {
-        error: "English title and body are required.",
+        error: m.cms_err_en_required(),
         values: {
           titleEn,
           bodyEn,
@@ -73,7 +74,10 @@ export const actions: Actions = {
 
     let slug: string;
     try {
-      slug = slugInput ? slugify(slugInput) : generateSlugFromTitle(titleEn);
+      // Pages may be nested ("about/team"): normalise per segment.
+      slug = slugInput
+        ? slugifyPath(slugInput)
+        : generateSlugFromTitle(titleEn);
       if (!slug) throw new Error("Empty slug");
     } catch {
       return fail(400, {

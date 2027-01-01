@@ -40,7 +40,14 @@ export { default as StatCard } from "../MetricTile.svelte";
 export { default as Badge } from "../StatusBadge.svelte";
 
 // Feedback and actions
+export {
+  default as Button,
+  buttonVariants,
+  type ButtonVariant,
+  type ButtonSize,
+} from "./Button.svelte";
 export { default as EmptyState } from "../EmptyState.svelte";
+export { default as LoadState } from "../LoadState.svelte";
 export { default as Banner } from "../Banner.svelte";
 export { default as LinkAction } from "./LinkAction.svelte";
 export { default as ActionMenu } from "../ActionMenu.svelte";

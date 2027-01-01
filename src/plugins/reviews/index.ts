@@ -22,7 +22,7 @@
  */
 import { Star } from "@lucide/svelte";
 import { defineKhaopadPlugin } from "$lib/plugins/types";
-import { registerNavItem } from "$lib/components/admin/sidebar-nav";
+import { registerNavItem } from "$lib/components/admin/nav-registry";
 import * as m from "$lib/paraglide/messages";
 import { registerWebhookEvent } from "$lib/plugins/webhook-events";
 
@@ -36,6 +36,8 @@ registerNavItem("shop", {
   icon: Star,
   // Editors moderate reviews, same trust level as comment moderation.
   roles: ["super_admin", "admin", "editor"],
+  // Sidebar: a sub-item of Products (reviews are of products).
+  parent: "/admin/shop/products",
 });
 
 export default defineKhaopadPlugin({

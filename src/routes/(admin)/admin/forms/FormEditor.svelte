@@ -11,22 +11,12 @@
 	import { enhance } from '$app/forms';
 	import * as m from '$lib/paraglide/messages';
 	import { slugify } from '$lib/utils';
-	import { Button } from '$lib/components/ui';
 	import { fieldTypeLabel } from '$lib/components/admin/field-type-labels';
-	import {
-		Banner,
-		Card,
-		CheckboxRow,
-		FormField,
-		Inline,
-		SaveBar,
-		Section,
-		Stack,
-		SwitchRow,
-		TextInput
-	} from '$lib/components/admin/kit';
+	import { Banner, Card, CheckboxRow, FormField, Inline, SaveBar, Section, Stack, SwitchRow, TextInput, Button } from '$lib/components/admin/kit';
 	import { DirtyState, guardUnsavedChanges, toast } from '$lib/components/admin';
 	import { ArrowDown, ArrowUp, Plus, Trash2 } from '@lucide/svelte';
+	import LocaleFields from '$lib/components/admin/LocaleFields.svelte';
+	import { toLocaleMap } from '$lib/i18n/locale-fields';
 	import type { FormField as FormFieldDef, FormRecord } from '$lib/server/content/types';
 
 	type Props = {
@@ -42,9 +32,11 @@
 		/** Id of the <form>, so a header action can submit it. */
 		id: string;
 		saveLabel: string;
+		/** Supported locales, display order (#202). */
+		locales?: string[];
 	};
 
-	let { existing = null, formState = null, action, id, saveLabel }: Props = $props();
+	let { existing = null, formState = null, action, id, saveLabel, locales = ['th', 'en'] }: Props = $props();
 
 	// Seeded once from the record; the inputs own the values after that.
 	// svelte-ignore state_referenced_locally
@@ -53,10 +45,11 @@
 	let key = $state(existing?.key ?? '');
 	// svelte-ignore state_referenced_locally
 	let enabled = $state(existing?.enabled ?? true);
+	// #202 — one thank-you message per supported locale (`success_<code>`).
 	// svelte-ignore state_referenced_locally
-	let successEn = $state(existing?.successMessages.en ?? '');
-	// svelte-ignore state_referenced_locally
-	let successTh = $state(existing?.successMessages.th ?? '');
+	let success = $state<Record<string, Record<string, string>>>({
+		success: toLocaleMap(existing?.successMessages)
+	});
 	// svelte-ignore state_referenced_locally
 	let fields = $state<FormFieldDef[]>(
 		existing?.fields ?? [
@@ -75,7 +68,7 @@
 	const derivedKey = $derived(slugify(key || label));
 	const isNew = $derived(!existing);
 
-	const snapshot = $derived(JSON.stringify({ label, key, enabled, successEn, successTh, fields }));
+	const snapshot = $derived(JSON.stringify({ label, key, enabled, success, fields }));
 	const dirty = new DirtyState('');
 	onMount(() => dirty.reset(snapshot));
 	$effect(() => dirty.update(snapshot));
@@ -183,9 +176,18 @@
 			{:else}
 				{#each fields as field, i (i)}
 					<Section>
+						<!-- Header row: the field's name and type on the start side, its
+						     move / delete controls on the end side of the same row. -->
 						<div class="flex items-center justify-between gap-2">
-							<span class="type-subheading">{fieldTypeLabel(field.kind)}</span>
-							<div class="flex items-center gap-1">
+							<span class="min-w-0">
+								<span class="type-subheading block truncate">
+									{(field.label ?? '').trim() || (field.kind ? fieldTypeLabel(field.kind) : fieldName(field, i))}
+								</span>
+								{#if field.kind && (field.label ?? '').trim()}
+									<span class="type-help ink-subdued block">{fieldTypeLabel(field.kind)}</span>
+								{/if}
+							</span>
+							<div class="flex shrink-0 items-center gap-1">
 								<Button
 									type="button"
 									variant="ghost"
@@ -288,18 +290,12 @@
 		</Card>
 
 		<Card title={m.cms_forms_success_messages()} description={m.cms_forms_success_help()}>
-			<div class="grid gap-[var(--admin-space-stack)] md:grid-cols-2 [&>*]:min-w-0">
-				<FormField label={m.admin_article_content_th()}>
-					{#snippet control(a)}
-						<TextInput id={a.id} name="success_th" bind:value={successTh} />
-					{/snippet}
-				</FormField>
-				<FormField label={m.admin_article_content_en()}>
-					{#snippet control(a)}
-						<TextInput id={a.id} name="success_en" bind:value={successEn} />
-					{/snippet}
-				</FormField>
-			</div>
+			<LocaleFields
+				{locales}
+				fields={[{ prefix: 'success', label: m.admin_form_default_message(), maxlength: 500 }]}
+				fallbacks={['en', 'th']}
+				bind:values={success}
+			/>
 		</Card>
 	</Stack>
 

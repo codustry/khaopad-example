@@ -37,6 +37,9 @@ import {
   type MeasureFamily,
 } from "./units";
 
+/** Statements per D1 batch for bulk writes. */
+const BATCH_SIZE = 50;
+
 /** D1 binds at most 100 parameters per statement. */
 const D1_MAX_BIND_PARAMS = 100;
 
@@ -59,7 +62,10 @@ export class AttributeError extends Error {
       | "UNKNOWN_UNIT"
       | "REQUIRED_MISSING"
       | "INVALID_VARIANT_AXIS"
-      | "IN_USE",
+      | "IN_USE"
+      | "HAS_VALUES",
+    /** Stored-value counts behind a HAS_VALUES refusal (#194). */
+    readonly usage?: { values: number; entities: number },
   ) {
     super(message);
     this.name = "AttributeError";
@@ -100,6 +106,14 @@ export interface ResolvedValue {
   /** Authored unit, e.g. 'mbar'. Null for non-measurements. */
   unit: string | null;
   measureFamily: string | null;
+  /** Locale of a per-language `text` value; null when not per-locale. */
+  locale: string | null;
+  /**
+   * Shop variants only (#386): true when the variant has no value of its
+   * own for this (attribute, qualifier, locale) and the row is the
+   * product's value. Absent for every other entity type.
+   */
+  inherited?: boolean;
 }
 
 /**
@@ -187,6 +201,140 @@ const PUBLIC_VISIBILITY: Record<string, (now: string) => SQL> = {
 export const PUBLIC_SPEC_ENTITY_TYPES: ReadonlySet<string> = new Set(
   Object.keys(PUBLIC_VISIBILITY),
 );
+
+/**
+ * Site setting holding the spec family every shop product inherits
+ * unless it has its own (#194). A plain JSON string in `site_settings`,
+ * so no migration.
+ */
+export const SHOP_SPEC_FAMILY_SETTING = "shop.specFamilyKey";
+
+export async function readShopSpecFamily(
+  d1: D1Database,
+): Promise<string | null> {
+  try {
+    const row = await d1
+      .prepare(`SELECT value FROM site_settings WHERE key = ?1`)
+      .bind(SHOP_SPEC_FAMILY_SETTING)
+      .first<{ value: string }>();
+    if (!row?.value) return null;
+    const v = JSON.parse(row.value);
+    return typeof v === "string" && v ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveShopSpecFamily(
+  d1: D1Database,
+  familyKey: string | null,
+): Promise<void> {
+  if (!familyKey) {
+    await d1
+      .prepare(`DELETE FROM site_settings WHERE key = ?1`)
+      .bind(SHOP_SPEC_FAMILY_SETTING)
+      .run();
+    return;
+  }
+  await d1
+    .prepare(
+      `INSERT INTO site_settings (key, value) VALUES (?1, ?2)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    )
+    .bind(SHOP_SPEC_FAMILY_SETTING, JSON.stringify(familyKey))
+    .run();
+}
+
+/** Family rows first in family order, then the rest in definition order. */
+function familyComparator(rank: Map<string, number>) {
+  return (
+    a: { attributeKey: string; position: number },
+    b: { attributeKey: string; position: number },
+  ) => {
+    const ra = rank.get(a.attributeKey) ?? Number.POSITIVE_INFINITY;
+    const rb = rank.get(b.attributeKey) ?? Number.POSITIVE_INFINITY;
+    if (ra !== rb) return ra < rb ? -1 : 1;
+    return (
+      a.position - b.position || a.attributeKey.localeCompare(b.attributeKey)
+    );
+  };
+}
+
+/**
+ * Family-order grouping: rows in the family's sort order (attributes
+ * the family does not declare after, in definition order), groups in
+ * the order of their first row.
+ */
+function familyOrderGroups(
+  rows: ResolvedValue[],
+  rank: Map<string, number>,
+): DatasheetGroup[] {
+  const byGroup = new Map<string | null, ResolvedValue[]>();
+  for (const row of [...rows].sort(familyComparator(rank))) {
+    const list = byGroup.get(row.groupKey) ?? [];
+    list.push(row);
+    byGroup.set(row.groupKey, list);
+  }
+  // Map insertion order = the group of the earliest family row.
+  return Array.from(byGroup.entries()).map(([groupKey, groupRows]) => ({
+    groupKey,
+    rows: groupRows,
+  }));
+}
+
+/**
+ * One language's rows (#386): per attribute and qualifier, the rows in
+ * `wanted`, else the non-localized ones, else `fallback`'s. Rows that
+ * are not per-language pass through.
+ */
+function pickLocale(
+  rows: ResolvedValue[],
+  wanted: string,
+  fallback: string,
+): ResolvedValue[] {
+  const bySlot = new Map<string, ResolvedValue[]>();
+  for (const r of rows) {
+    const k = `${r.attributeKey}|${r.qualifier ?? ""}`;
+    const list = bySlot.get(k) ?? [];
+    list.push(r);
+    bySlot.set(k, list);
+  }
+  const out: ResolvedValue[] = [];
+  for (const list of bySlot.values()) {
+    const choices = [wanted, null, fallback].map((l) =>
+      list.filter((r) => r.locale === l),
+    );
+    out.push(...(choices.find((c) => c.length > 0) ?? list.slice(0, 1)));
+  }
+  return out;
+}
+
+/** Definition-order grouping: the datasheet shape without a family. */
+function definitionOrderGroups(rows: ResolvedValue[]): DatasheetGroup[] {
+  const byGroup = new Map<string | null, ResolvedValue[]>();
+  for (const row of rows) {
+    const list = byGroup.get(row.groupKey) ?? [];
+    list.push(row);
+    byGroup.set(row.groupKey, list);
+  }
+  return (
+    Array.from(byGroup.entries())
+      .map(([groupKey, groupRows]) => ({
+        groupKey,
+        rows: groupRows.sort(
+          (a, b) =>
+            a.position - b.position ||
+            a.attributeKey.localeCompare(b.attributeKey),
+        ),
+      }))
+      // Ungrouped rows last — a named group is more specific than none.
+      .sort((a, b) => {
+        if (a.groupKey === null) return 1;
+        if (b.groupKey === null) return -1;
+        return a.groupKey.localeCompare(b.groupKey);
+      })
+  );
+}
 
 export class AttributeService {
   private db: ReturnType<typeof drizzle>;
@@ -341,9 +489,76 @@ export class AttributeService {
   }
 
   /**
-   * Delete a definition. Refuses while any family still declares it —
-   * cascading would silently strip the attribute from every product that
-   * carries it.
+   * How many stored values reference an attribute, and on how many
+   * entities (#194). What a delete would destroy, so the admin can say so.
+   */
+  async attributeUsage(
+    key: string,
+  ): Promise<{ values: number; entities: number }> {
+    const attr = await this.getAttributeByKey(key);
+    if (!attr) return { values: 0, entities: 0 };
+    const row = await this.db
+      .select({
+        values: sql<number>`count(*)`,
+        entities: sql<number>`count(DISTINCT ${attributeValues.entityType} || ':' || ${attributeValues.entityId})`,
+      })
+      .from(attributeValues)
+      .where(eq(attributeValues.attributeId, attr.id))
+      .get();
+    return {
+      values: Number(row?.values ?? 0),
+      entities: Number(row?.entities ?? 0),
+    };
+  }
+
+  /**
+   * Stored-value counts for every attribute in one query, keyed by
+   * attribute key — the /admin/specs table shows it per row.
+   */
+  async usageByAttribute(): Promise<Map<string, number>> {
+    const rows = await this.db
+      .select({
+        key: attributeDefinitions.key,
+        values: sql<number>`count(*)`,
+      })
+      .from(attributeValues)
+      .innerJoin(
+        attributeDefinitions,
+        eq(attributeDefinitions.id, attributeValues.attributeId),
+      )
+      .groupBy(attributeDefinitions.key)
+      .all();
+    return new Map(rows.map((r) => [r.key, Number(r.values)]));
+  }
+
+  /**
+   * Up to `limit` entities that carry a value for this attribute, so a
+   * refused delete can point at where the values live.
+   */
+  async entitiesWithValues(
+    key: string,
+    limit = 10,
+  ): Promise<{ entityType: string; entityId: string }[]> {
+    const attr = await this.getAttributeByKey(key);
+    if (!attr) return [];
+    return this.db
+      .selectDistinct({
+        entityType: attributeValues.entityType,
+        entityId: attributeValues.entityId,
+      })
+      .from(attributeValues)
+      .where(eq(attributeValues.attributeId, attr.id))
+      .orderBy(asc(attributeValues.entityType), asc(attributeValues.entityId))
+      .limit(limit)
+      .all();
+  }
+
+  /**
+   * Delete a definition. Refuses while any family still declares it, and
+   * (#194) while any value is stored for it: the FK cascade on
+   * attribute_values would otherwise destroy every value silently and
+   * unrecoverably. The caller clears the values first (each entity's
+   * spec panel) or renames the attribute instead.
    */
   async deleteAttribute(key: string): Promise<void> {
     const attr = await this.getAttributeByKey(key);
@@ -364,9 +579,69 @@ export class AttributeService {
         "IN_USE",
       );
     }
+    const usage = await this.attributeUsage(key);
+    if (usage.values > 0) {
+      throw new AttributeError(
+        `Cannot delete "${key}" — ${usage.values} stored value(s) on ${usage.entities} item(s) use it. Remove those values first, or rename the attribute instead.`,
+        "HAS_VALUES",
+        usage,
+      );
+    }
     await this.db
       .delete(attributeDefinitions)
       .where(eq(attributeDefinitions.id, attr.id));
+  }
+
+  /**
+   * Rename an attribute's machine key (#194). Values, family membership
+   * and labels all reference `attribute_id`, so this is one UPDATE and
+   * no data moves — the supported way to fix a key that baked a
+   * qualifier in (`nominal_speed_50_60_hz` → `nominal_speed`).
+   */
+  async renameAttribute(oldKey: string, newKey: string): Promise<void> {
+    assertValidKey(newKey, "attribute key");
+    const attr = await this.getAttributeByKey(oldKey);
+    if (!attr) {
+      throw new AttributeError(
+        `Unknown attribute "${oldKey}"`,
+        "UNKNOWN_ATTRIBUTE",
+      );
+    }
+    if (oldKey === newKey) return;
+    if (await this.getAttributeByKey(newKey)) {
+      throw new AttributeError(
+        `An attribute with key "${newKey}" already exists`,
+        "DUPLICATE_KEY",
+      );
+    }
+    await this.db
+      .update(attributeDefinitions)
+      .set({ key: newKey, updatedAt: this.now() })
+      .where(eq(attributeDefinitions.id, attr.id));
+  }
+
+  /**
+   * Per-locale labels for every attribute, keyed by attribute key, in
+   * one query. Missing translations are simply absent; callers fall back
+   * to the key.
+   */
+  async attributeLabels(locale: string): Promise<Map<string, string>> {
+    const rows = await this.db
+      .select({
+        key: attributeDefinitions.key,
+        label: attributeDefinitionLocalizations.label,
+      })
+      .from(attributeDefinitionLocalizations)
+      .innerJoin(
+        attributeDefinitions,
+        eq(
+          attributeDefinitions.id,
+          attributeDefinitionLocalizations.attributeId,
+        ),
+      )
+      .where(eq(attributeDefinitionLocalizations.locale, locale))
+      .all();
+    return new Map(rows.map((r) => [r.key, r.label]));
   }
 
   // ─── Families ─────────────────────────────────────────────
@@ -456,13 +731,25 @@ export class AttributeService {
       }
     }
 
+    // No explicit position → append after the family's last attribute
+    // (#194), so adding never silently reorders the datasheet.
+    let sortOrder = opts.sortOrder;
+    if (sortOrder === undefined) {
+      const last = await this.db
+        .select({ max: sql<number | null>`max(${familyAttributes.sortOrder})` })
+        .from(familyAttributes)
+        .where(eq(familyAttributes.familyId, family.id))
+        .get();
+      sortOrder = last?.max == null ? 10 : Number(last.max) + 10;
+    }
+
     await this.db
       .insert(familyAttributes)
       .values({
         familyId: family.id,
         attributeId: attr.id,
         required: opts.required ?? false,
-        sortOrder: opts.sortOrder ?? 0,
+        sortOrder,
         isVariantAxis: opts.isVariantAxis ?? false,
         createdAt: this.now(),
       })
@@ -490,6 +777,244 @@ export class AttributeService {
       familyId: family.id,
       createdAt: this.now(),
     });
+  }
+
+  /** Drop an entity's own family binding, so it inherits again (#194). */
+  async unassignFamily(entityType: string, entityId: string): Promise<void> {
+    await this.db
+      .delete(entityFamilies)
+      .where(
+        and(
+          eq(entityFamilies.entityType, entityType),
+          eq(entityFamilies.entityId, entityId),
+        ),
+      );
+  }
+
+  /**
+   * The family an entity carries, and where that came from (#194):
+   *
+   *   1. its own `entity_families` row (a per-entry override), else
+   *   2. `declaredFamilyKey` — the collection's declaration, if that
+   *      family still exists, else
+   *   3. none — the spec panel stays unscoped.
+   */
+  async resolveEntityFamily(
+    entityType: string,
+    entityId: string,
+    declaredFamilyKey?: string | null,
+  ): Promise<{
+    familyKey: string | null;
+    source: "entity" | "declared" | null;
+    /** The entity's own override, whatever the declaration says. */
+    overrideKey: string | null;
+  }> {
+    const own = await this.db
+      .select({ key: attributeFamilies.key })
+      .from(entityFamilies)
+      .innerJoin(
+        attributeFamilies,
+        eq(attributeFamilies.id, entityFamilies.familyId),
+      )
+      .where(
+        and(
+          eq(entityFamilies.entityType, entityType),
+          eq(entityFamilies.entityId, entityId),
+        ),
+      )
+      .limit(1)
+      .get();
+    if (own)
+      return { familyKey: own.key, source: "entity", overrideKey: own.key };
+    if (declaredFamilyKey && (await this.getFamily(declaredFamilyKey))) {
+      return {
+        familyKey: declaredFamilyKey,
+        source: "declared",
+        overrideKey: null,
+      };
+    }
+    return { familyKey: null, source: null, overrideKey: null };
+  }
+
+  /**
+   * The family an entity's container declares (#194): a registry entry
+   * takes its collection's `attribute_family_key`; a shop product (or
+   * variant) takes the store-wide default in site settings
+   * (`SHOP_SPEC_FAMILY_SETTING`). Null when nothing is declared.
+   */
+  async declaredFamilyFor(
+    entityType: string,
+    entityId: string,
+  ): Promise<string | null> {
+    if (entityType === "entry") {
+      const row = await this.d1
+        .prepare(
+          `SELECT c.attribute_family_key AS k FROM entries e
+             JOIN collections c ON c.id = e.collection_id
+            WHERE e.id = ?1`,
+        )
+        .bind(entityId)
+        .first<{ k: string | null }>();
+      return row?.k ?? null;
+    }
+    if (entityType === "shop_product") {
+      return readShopSpecFamily(this.d1);
+    }
+    if (entityType === "shop_variant") {
+      // #386: a variant follows its product's effective family (the
+      // product's own, else the store default), so both panels and the
+      // public datasheet line up row for row.
+      const productId = await this.variantProductId(entityId);
+      const storeDefault = await readShopSpecFamily(this.d1);
+      if (!productId) return storeDefault;
+      return (
+        await this.resolveEntityFamily("shop_product", productId, storeDefault)
+      ).familyKey;
+    }
+    return null;
+  }
+
+  /** The product a shop variant belongs to, or null for an unknown id. */
+  async variantProductId(variantId: string): Promise<string | null> {
+    const row = await this.d1
+      .prepare(
+        `SELECT product_id AS p FROM shop_product_variants WHERE id = ?1`,
+      )
+      .bind(variantId)
+      .first<{ p: string }>();
+    return row?.p ?? null;
+  }
+
+  /**
+   * How many values each entity stores of its own, in one query (#386:
+   * the product page lists variants with their own spec count).
+   */
+  async ownValueCounts(
+    entityType: string,
+    entityIds: string[],
+  ): Promise<Map<string, number>> {
+    const rows = await this.loadChunked(entityIds, (chunk) =>
+      this.db
+        .select({
+          entityId: attributeValues.entityId,
+          n: sql<number>`count(*)`,
+        })
+        .from(attributeValues)
+        .where(
+          and(
+            eq(attributeValues.entityType, entityType),
+            inArray(attributeValues.entityId, chunk),
+          ),
+        )
+        .groupBy(attributeValues.entityId)
+        .all(),
+    );
+    return new Map(rows.map((r) => [r.entityId, Number(r.n)]));
+  }
+
+  /**
+   * Family order for a set of entities (#194): when every entity
+   * resolves to the SAME effective family, its attribute keys ranked in
+   * the family's sort order. Null when they differ or have none — the
+   * reader then keeps definition order.
+   */
+  async familyRank(
+    entityType: string,
+    entityIds: string[],
+  ): Promise<{ familyKey: string; rank: Map<string, number> } | null> {
+    if (entityIds.length === 0) return null;
+    let familyKey: string | null = null;
+    for (const id of entityIds) {
+      const declared = await this.declaredFamilyFor(entityType, id);
+      const resolved = await this.resolveEntityFamily(entityType, id, declared);
+      if (!resolved.familyKey) return null;
+      if (familyKey !== null && resolved.familyKey !== familyKey) return null;
+      familyKey = resolved.familyKey;
+    }
+    if (!familyKey) return null;
+    const list = await this.familyAttributeList(familyKey);
+    return {
+      familyKey,
+      rank: new Map(list.map((r, i) => [r.attribute.key, i])),
+    };
+  }
+
+  /** A family by key, or null. */
+  async getFamily(key: string) {
+    return (
+      (await this.db
+        .select()
+        .from(attributeFamilies)
+        .where(eq(attributeFamilies.key, key))
+        .limit(1)
+        .get()) ?? null
+    );
+  }
+
+  /**
+   * Take an attribute out of a family (#194). Stored values are kept:
+   * they still show on the entity (as "outside this family") and the
+   * attribute can be re-added. Deleting the definition stays refused
+   * while values exist.
+   */
+  async removeAttributeFromFamily(
+    familyKey: string,
+    attributeKey: string,
+  ): Promise<void> {
+    const family = await this.requireFamily(familyKey);
+    const attr = await this.getAttributeByKey(attributeKey);
+    if (!attr) {
+      throw new AttributeError(
+        `Unknown attribute "${attributeKey}"`,
+        "UNKNOWN_ATTRIBUTE",
+      );
+    }
+    await this.db
+      .delete(familyAttributes)
+      .where(
+        and(
+          eq(familyAttributes.familyId, family.id),
+          eq(familyAttributes.attributeId, attr.id),
+        ),
+      );
+  }
+
+  /**
+   * Move one attribute a step up or down in its family's datasheet order
+   * (#194). Renumbers the whole family to 10, 20, 30… so ties left by the
+   * old free-number input resolve into a stable order, and so a later
+   * hand-typed sortOrder still has room to land between two rows.
+   */
+  async moveFamilyAttribute(
+    familyKey: string,
+    attributeKey: string,
+    direction: "up" | "down",
+  ): Promise<void> {
+    const family = await this.requireFamily(familyKey);
+    const list = await this.familyAttributeList(familyKey);
+    const from = list.findIndex((r) => r.attribute.key === attributeKey);
+    if (from === -1) {
+      throw new AttributeError(
+        `"${attributeKey}" is not in family "${familyKey}"`,
+        "UNKNOWN_ATTRIBUTE",
+      );
+    }
+    const to = direction === "up" ? from - 1 : from + 1;
+    if (to < 0 || to >= list.length) return;
+    [list[from], list[to]] = [list[to], list[from]];
+    for (let i = 0; i < list.length; i++) {
+      const sortOrder = (i + 1) * 10;
+      if (list[i].sortOrder === sortOrder) continue;
+      await this.db
+        .update(familyAttributes)
+        .set({ sortOrder })
+        .where(
+          and(
+            eq(familyAttributes.familyId, family.id),
+            eq(familyAttributes.attributeId, list[i].attribute.id),
+          ),
+        );
+    }
   }
 
   /** Attributes a family declares, in display order. */
@@ -529,6 +1054,101 @@ export class AttributeService {
   }
 
   // ─── Values ───────────────────────────────────────────────
+
+  /**
+   * Validate one value exactly as `setValue` would, without writing
+   * (#194 bulk import preview). Throws the same AttributeError.
+   */
+  async checkValue(attributeKey: string, input: RawValueInput) {
+    const attr = await this.getAttributeByKey(attributeKey);
+    if (!attr) {
+      throw new AttributeError(
+        `Unknown attribute "${attributeKey}"`,
+        "UNKNOWN_ATTRIBUTE",
+      );
+    }
+    return this.normalizeValue(attr, input);
+  }
+
+  /**
+   * The stored columns for one value of `attr`, validated (#194). Pure
+   * apart from the definition passed in: the bulk import plans many
+   * values against one `listAttributes()` read.
+   */
+  normalizeValue(attr: AttributeDefinition, input: RawValueInput) {
+    if (input.kind !== attr.dataType) {
+      throw new AttributeError(
+        `Attribute "${attr.key}" is a ${attr.dataType}, but a ${input.kind} value was supplied`,
+        "INVALID_VALUE",
+      );
+    }
+    return this.buildValueRow(attr, input);
+  }
+
+  /**
+   * Write many values in a few round trips (#194 bulk import): one upsert
+   * per value on the (entity, attribute, locale, qualifier) unique index,
+   * sent in D1 batches. Every value is validated before anything is
+   * written; a bad one throws and nothing lands.
+   */
+  async setValuesBatch(
+    items: Array<{
+      entityType: string;
+      entityId: string;
+      attributeKey: string;
+      input: RawValueInput;
+      qualifier?: string;
+    }>,
+  ): Promise<number> {
+    if (items.length === 0) return 0;
+    const defs = new Map((await this.listAttributes()).map((a) => [a.key, a]));
+    const now = this.now();
+    const statements = items.map((it) => {
+      const attr = defs.get(it.attributeKey);
+      if (!attr) {
+        throw new AttributeError(
+          `Unknown attribute "${it.attributeKey}"`,
+          "UNKNOWN_ATTRIBUTE",
+        );
+      }
+      const row = this.normalizeValue(attr, it.input);
+      return this.d1
+        .prepare(
+          `INSERT INTO attribute_values
+             (id, entity_type, entity_id, attribute_id, locale, qualifier,
+              value_number_min, value_number_max, value_unit, value_text,
+              value_json, value_bool, created_at, updated_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
+           ON CONFLICT (entity_type, entity_id, attribute_id, locale, qualifier)
+           DO UPDATE SET value_number_min = excluded.value_number_min,
+                         value_number_max = excluded.value_number_max,
+                         value_unit = excluded.value_unit,
+                         value_text = excluded.value_text,
+                         value_json = excluded.value_json,
+                         value_bool = excluded.value_bool,
+                         updated_at = excluded.updated_at`,
+        )
+        .bind(
+          nanoid(),
+          it.entityType,
+          it.entityId,
+          attr.id,
+          row.locale ?? NON_LOCALIZED_SENTINEL,
+          it.qualifier || UNQUALIFIED_SENTINEL,
+          row.valueNumberMin,
+          row.valueNumberMax,
+          row.valueUnit,
+          row.valueText,
+          row.valueJson,
+          row.valueBool === null ? null : row.valueBool ? 1 : 0,
+          now,
+        );
+    });
+    for (let i = 0; i < statements.length; i += BATCH_SIZE) {
+      await this.d1.batch(statements.slice(i, i + BATCH_SIZE));
+    }
+    return statements.length;
+  }
 
   /**
    * Set one attribute value, normalizing measurements on the way in.
@@ -903,33 +1523,71 @@ export class AttributeService {
     entityId: string,
     locale?: string,
   ): Promise<DatasheetGroup[]> {
-    const resolved = await this.resolveValues(entityType, [entityId], locale);
+    return (await this.datasheetWithFamily(entityType, entityId, locale))
+      .groups;
+  }
+
+  /**
+   * `datasheet()` plus the family that ordered it (#194). With an
+   * effective family, rows follow the family's sort order (attributes the
+   * family does not declare come after, in definition order) and groups
+   * follow their first row. Without one, definition order as before.
+   */
+  async datasheetWithFamily(
+    entityType: string,
+    entityId: string,
+    locale?: string,
+  ): Promise<{ familyKey: string | null; groups: DatasheetGroup[] }> {
+    const [resolved, family] = await Promise.all([
+      this.resolveValues(entityType, [entityId], locale),
+      this.familyRank(entityType, [entityId]),
+    ]);
     const rows = resolved.get(entityId) ?? [];
-
-    const byGroup = new Map<string | null, ResolvedValue[]>();
-    for (const row of rows) {
-      const list = byGroup.get(row.groupKey) ?? [];
-      list.push(row);
-      byGroup.set(row.groupKey, list);
+    if (family) {
+      return {
+        familyKey: family.familyKey,
+        groups: familyOrderGroups(rows, family.rank),
+      };
     }
+    return { familyKey: null, groups: definitionOrderGroups(rows) };
+  }
 
-    return (
-      Array.from(byGroup.entries())
-        .map(([groupKey, groupRows]) => ({
-          groupKey,
-          rows: groupRows.sort(
-            (a, b) =>
-              a.position - b.position ||
-              a.attributeKey.localeCompare(b.attributeKey),
-          ),
-        }))
-        // Ungrouped rows last — a named group is more specific than none.
-        .sort((a, b) => {
-          if (a.groupKey === null) return 1;
-          if (b.groupKey === null) return -1;
-          return a.groupKey.localeCompare(b.groupKey);
-        })
-    );
+  /**
+   * The storefront's datasheets for one product's variants (#386), keyed
+   * by variant id: each variant's own values with the product's filling
+   * every gap, in the product's family order. Per-language text is
+   * narrowed to `locale` (else the non-localized value, else the default
+   * locale), since a page shows one language. Variants with no values at
+   * all are left out.
+   */
+  async variantDatasheets(
+    productId: string,
+    variantIds: string[],
+    locale?: string,
+  ): Promise<Record<string, DatasheetGroup[]>> {
+    const wanted = locale ?? this.opts.defaultLocale;
+    const storeDefault = await readShopSpecFamily(this.d1);
+    const [resolved, family] = await Promise.all([
+      this.resolveValues("shop_variant", variantIds, wanted),
+      this.resolveEntityFamily("shop_product", productId, storeDefault),
+    ]);
+    const rank = family.familyKey
+      ? new Map(
+          (await this.familyAttributeList(family.familyKey)).map((r, i) => [
+            r.attribute.key,
+            i,
+          ]),
+        )
+      : null;
+    const out: Record<string, DatasheetGroup[]> = {};
+    for (const [variantId, rows] of resolved) {
+      const shown = pickLocale(rows, wanted, this.opts.defaultLocale);
+      if (shown.length === 0) continue;
+      out[variantId] = rank
+        ? familyOrderGroups(shown, rank)
+        : definitionOrderGroups(shown);
+    }
+    return out;
   }
 
   /**
@@ -946,6 +1604,8 @@ export class AttributeService {
     locale?: string,
   ): Promise<{
     entityIds: string[];
+    /** The family shared by every entity, which ordered the rows (#194). */
+    familyKey: string | null;
     rows: {
       attributeKey: string;
       label: string;
@@ -955,7 +1615,10 @@ export class AttributeService {
       values: (ResolvedValue | null)[];
     }[];
   }> {
-    const resolved = await this.resolveValues(entityType, entityIds, locale);
+    const [resolved, family] = await Promise.all([
+      this.resolveValues(entityType, entityIds, locale),
+      this.familyRank(entityType, entityIds),
+    ]);
 
     // Union of attributes across all entities, keeping definition order.
     const attrOrder = new Map<
@@ -980,9 +1643,16 @@ export class AttributeService {
       }
     }
 
+    // #194: entities that share one family compare in its order.
+    const byFamily = family ? familyComparator(family.rank) : null;
     const rows = Array.from(attrOrder.entries())
-      .sort(
-        ([ka, a], [kb, b]) => a.position - b.position || ka.localeCompare(kb),
+      .sort(([ka, a], [kb, b]) =>
+        byFamily
+          ? byFamily(
+              { attributeKey: ka, position: a.position },
+              { attributeKey: kb, position: b.position },
+            )
+          : a.position - b.position || ka.localeCompare(kb),
       )
       .map(([attributeKey, meta]) => ({
         attributeKey,
@@ -996,7 +1666,7 @@ export class AttributeService {
         ),
       }));
 
-    return { entityIds, rows };
+    return { entityIds, familyKey: family?.familyKey ?? null, rows };
   }
 
   /**
@@ -1160,6 +1830,64 @@ export class AttributeService {
     entityIds: string[],
     locale?: string,
   ): Promise<Map<string, ResolvedValue[]>> {
+    const own = await this.resolveOwnValues(entityType, entityIds, locale);
+    if (entityType !== "shop_variant" || entityIds.length === 0) return own;
+    return this.withProductFallback(entityIds, own, locale);
+  }
+
+  /**
+   * #386: a variant's datasheet is its own values, plus its product's
+   * value for every (attribute, qualifier, locale) the variant leaves
+   * unset. Rows carry `inherited` so a client can tell them apart. A
+   * variant with no values of its own reads exactly like its product.
+   */
+  private async withProductFallback(
+    variantIds: string[],
+    own: Map<string, ResolvedValue[]>,
+    locale?: string,
+  ): Promise<Map<string, ResolvedValue[]>> {
+    const links = await this.loadChunked(variantIds, async (chunk) => {
+      const ids = sql.join(
+        chunk.map((id) => sql`${id}`),
+        sql`, `,
+      );
+      return this.db.all<{ id: string; productId: string }>(
+        sql`SELECT id, product_id AS productId FROM shop_product_variants WHERE id IN (${ids})`,
+      );
+    });
+    const productOf = new Map(links.map((l) => [l.id, l.productId]));
+    const productIds = Array.from(new Set(productOf.values()));
+    const productRows = await this.resolveOwnValues(
+      "shop_product",
+      productIds,
+      locale,
+    );
+    const slot = (r: ResolvedValue) =>
+      `${r.attributeKey}|${r.qualifier ?? ""}|${r.locale ?? ""}`;
+
+    const out = new Map<string, ResolvedValue[]>();
+    for (const variantId of variantIds) {
+      const mine = (own.get(variantId) ?? []).map((r) => ({
+        ...r,
+        inherited: false,
+      }));
+      const taken = new Set(mine.map(slot));
+      const productId = productOf.get(variantId);
+      const fallback = (productId ? (productRows.get(productId) ?? []) : [])
+        .filter((r) => !taken.has(slot(r)))
+        .map((r) => ({ ...r, inherited: true }));
+      const rows = [...mine, ...fallback];
+      if (rows.length > 0) out.set(variantId, rows);
+    }
+    return out;
+  }
+
+  /** One entity type's own stored values, resolved for rendering. */
+  private async resolveOwnValues(
+    entityType: string,
+    entityIds: string[],
+    locale?: string,
+  ): Promise<Map<string, ResolvedValue[]>> {
     const out = new Map<string, ResolvedValue[]>();
     if (entityIds.length === 0) return out;
 
@@ -1173,6 +1901,7 @@ export class AttributeService {
           valueNumberMin: attributeValues.valueNumberMin,
           valueNumberMax: attributeValues.valueNumberMax,
           qualifier: attributeValues.qualifier,
+          locale: attributeValues.locale,
           valueUnit: attributeValues.valueUnit,
           valueText: attributeValues.valueText,
           valueJson: attributeValues.valueJson,
@@ -1230,6 +1959,7 @@ export class AttributeService {
         standardValue: r.valueNumberMin,
         standardValueMax: r.valueNumberMax,
         qualifier: r.qualifier === "*" ? null : r.qualifier,
+        locale: r.locale === NON_LOCALIZED_SENTINEL ? null : r.locale,
         unit: r.valueUnit,
         measureFamily: r.measureFamily,
         displayValue: this.displayValueOf(r),
